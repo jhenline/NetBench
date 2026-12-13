@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NetBench</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/vendor/chart.umd.min.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <h1>NetBench</h1>
+    <nav aria-label="Sections">
+      <a href="#run" data-tab="run">Run a test</a>
+      <a href="#results" data-tab="results">Results</a>
+      <a href="#compare" data-tab="compare">Compare</a>
+    </nav>
+    <button type="button" id="theme" class="ghost" aria-label="Switch light or dark theme">Theme</button>
+  </header>
+
+  <main>
+    <!-- Run ----------------------------------------------------------------->
+    <section id="tab-run" class="tab" hidden>
+      <h2>Run a test</h2>
+      <p class="muted">Start <code>iperf3 -s</code> on the wired server, connect this computer the way you want to test, then start.</p>
+      <form id="run-form" class="card form" autocomplete="off">
+        <label><span>Label</span>
+          <input name="label" required placeholder="ethernet, moca, wifi upstairs…" list="label-ideas">
+          <datalist id="label-ideas"><option value="ethernet"><option value="moca"><option value="wifi"></datalist>
+        </label>
+        <label><span>Notes <span class="muted">(optional)</span></span>
+          <input name="notes" placeholder="AP in hallway, Mac in bedroom">
+        </label>
+        <div class="row">
+          <label>iperf3 server IPv4 address
+            <input name="server" required inputmode="decimal" placeholder="192.168.1.148">
+          </label>
+          <label>Seconds per test
+            <input name="seconds" type="number" min="10" step="1" required>
+          </label>
+          <label>Passes
+            <input name="repeats" type="number" min="1" max="10" step="1" value="1" required>
+          </label>
+          <label>Internet plan speed (Mbps)
+            <input name="internet_mbps" type="number" min="0" step="any" required>
+            <small class="muted">For the real-life tests. 0 skips them.</small>
+          </label>
+        </div>
+        <p id="hint" class="hint" hidden></p>
+        <div class="actions">
+          <button type="button" id="check" class="secondary">Check connection</button>
+          <button type="submit" id="start">Start test</button>
+          <button type="button" id="cancel" class="danger" hidden>Cancel</button>
+          <span id="estimate" class="muted"></span>
+        </div>
+      </form>
+
+      <div id="preflight" class="card" hidden></div>
+
+      <div id="progress" class="card" hidden>
+        <div class="progress-head">
+          <strong id="progress-state"></strong>
+          <span id="progress-time" class="muted"></span>
+        </div>
+        <div class="bar" role="progressbar" aria-label="Test progress" aria-valuemin="0" aria-valuemax="100">
+          <div id="progress-fill"></div>
+        </div>
+        <pre id="log" aria-live="polite"></pre>
+        <p id="progress-done" hidden></p>
+      </div>
+    </section>
+
+    <!-- Results -------------------------------------------------------------->
+    <section id="tab-results" class="tab" hidden>
+      <h2>Saved results</h2>
+      <div id="results-list"></div>
+      <div id="result-view"></div>
+    </section>
+
+    <!-- Compare -------------------------------------------------------------->
+    <section id="tab-compare" class="tab" hidden>
+      <h2>Compare results</h2>
+      <form id="compare-form" class="card">
+        <p class="muted">Tick two or more results. The baseline is the one the others are measured against.</p>
+        <table class="picker">
+          <thead><tr><th scope="col">Include</th><th scope="col">Baseline</th><th scope="col">Label</th><th scope="col">Date</th><th scope="col">Link</th></tr></thead>
+          <tbody id="compare-picker"></tbody>
+        </table>
+        <div class="actions"><button type="submit">Compare</button></div>
+      </form>
+      <div id="compare-view"></div>
+    </section>
+  </main>
+
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

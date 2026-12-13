@@ -1,10 +1,10 @@
-# MoCA Ethernet Tester
+# NetBench
 
 Use [lan_test.py](lan_test.py) to compare LAN connections from the same Mac: direct Ethernet, a pair of MoCA adapters (such as the ScreenBeam ECB7250), Wi-Fi, or anything else. Each run measures throughput, latency under load, jitter and packet loss, and is saved under a name you choose. You can then compare any two or more saved runs side by side.
 
 ## Setup
 
-- **Client (Mac)** — Python 3.7 or later, `ping`, and `iperf3`. If you use Homebrew, install `iperf3` with `brew install iperf3`. The script uses the Python standard library.
+- **Client (Mac)** — Python 3.7 or later (3.10 or later for the web interface), `ping`, and `iperf3`. If you use Homebrew, install `iperf3` with `brew install iperf3`. The script uses the Python standard library.
 - **Server (Linux)** — A wired machine running `iperf3`. On Debian or Ubuntu, install it with `sudo apt install iperf3`. Start `iperf3 -s` and leave it running for all tests. The default port is 5201 (TCP and UDP).
 
 | Run | Connection from the Mac to the switch |
@@ -22,6 +22,31 @@ A short coax cable gives you a baseline for the MoCA adapter pair. Use the wall 
 - Keep the Mac plugged in to power, not on battery.
 - Run Wi-Fi tests 3 times (the menu suggests this) from the spot where you will actually use the connection.
 - If the script warns that wired idle ping is over 1 ms, look for energy-efficient Ethernet or power-saving settings on the Mac, server or switch. That delay is added to every result.
+
+## Web interface
+
+```sh
+python3 web.py
+```
+
+This opens NetBench in your browser at `http://127.0.0.1:8765/`. It has three tabs:
+
+- **Run a test**: the same settings as the menu, plus a **Check connection** button that runs the pre-flight checks. During a run you see a live log, the elapsed time and about how long is left. **Cancel** stops after the step that's running, and nothing is saved.
+- **Results**: every saved run. Open one to see its summary, charts and all its numbers, and to rename it, edit its notes or delete it. For multi-pass runs it also charts each pass.
+- **Compare**: tick two or more results (up to 8) and pick a baseline. You get the summary table (★ marks the best, with % change from the baseline and good/fair/poor badges) and charts:
+  - TCP throughput
+  - Latency, with the median as the bar and a whisker up to the 95th percentile
+  - UDP jitter
+  - UDP packet loss
+  - For runs that include the real-life tests: real-life throughput and latency
+
+  Each chart has a **PNG** button. **All numbers** opens the full table. The address bar keeps the comparison (for example `#compare/ethernet,moca`), so you can bookmark it.
+
+The page follows your system's light or dark setting; the button at the top right overrides it. The web interface and the command line share the same `results/` folder and settings.
+
+Only one test runs at a time. Leave the terminal window with `web.py` open while you use the page, and press Ctrl-C there to stop it.
+
+**Use it from another device.** By default only this computer can open the page. To use it from a phone or another computer on your network, start it with `python3 web.py --host 0.0.0.0` and open `http://<this computer's IP>:8765/`. Anyone on the network who can reach that address can start tests and edit results. Other options: `--port` and `--no-browser`.
 
 ## Interactive menu
 

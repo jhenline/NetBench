@@ -157,11 +157,29 @@ def udp(host, reverse, rate=UDP_RATE, seconds=UDP_SECONDS):
     return {"loss_pct": float(received["lost_percent"]), "jitter_ms": float(received["jitter_ms"])}
 
 
-def measure_real(host, seconds, internet_mbps):
+class Cancelled(Exception):
+    """Raised between tests when a run is cancelled; nothing is saved."""
+
+
+def check_cancel(cancel):
+    if cancel is not None and cancel.is_set():
+        raise Cancelled("Test cancelled. Nothing was saved.")
+
+
+def estimate_seconds(seconds, repeats=1, internet_mbps=None):
+    """Rough duration of a run, for progress estimates."""
+    per_pass = IDLE_PINGS * PING_INTERVAL + 5 * (seconds + WARMUP + 2) + 2 * (UDP_SECONDS + 2)
+    if internet_mbps:
+        per_pass += len(REAL_TESTS) * (seconds + WARMUP + 2) + STREAM_SECONDS + 2
+    return repeats * per_pass
+
+
+def measure_real(host, seconds, internet_mbps, log=print, cancel=None):
     """Traffic a household actually makes: downloads at the plan speed and a 4K stream."""
     results = {"tcp": {}, "latency": {}, "udp": {}}
     for name, streams, bidir, phase in REAL_TESTS:
-        print(f"  {name} ({internet_mbps:g} Mbps), with ping...", flush=True)
+        check_cancel(cancel)
+        log(f"  {name} ({internet_mbps:g} Mbps), with ping...")
         # iperf3 applies -b to each stream (and to each direction with --bidir).
         flags = ["-P", str(streams), "-b", f"{internet_mbps / streams:g}M"]
         flags.append("--bidir" if bidir else "-R")
@@ -171,7 +189,8 @@ def measure_real(host, seconds, internet_mbps):
             results["tcp"][name + ", down"] = throughput(end, "_bidir_reverse")
         else:
             results["tcp"][name] = throughput(end, "")
-    print(f"  4K stream, UDP {STREAM_RATE}bps down for {STREAM_SECONDS} s...", flush=True)
+    check_cancel(cancel)
+    log(f"  4K stream, UDP {STREAM_RATE}bps down for {STREAM_SECONDS} s...")
     results["udp"]["stream"] = udp(host, True, STREAM_RATE, STREAM_SECONDS)
     return results
 
@@ -181,16 +200,17 @@ def real_tcp_names():
         yield from ((name + ", up", name + ", down") if bidir else (name,))
 
 
-def measure_pass(host, seconds, internet_mbps=None):
+def measure_pass(host, seconds, internet_mbps=None, log=print, cancel=None):
     results = {"tcp": {}, "latency": {}, "udp": {}}
-    print("  Idle ping...", flush=True)
+    log("  Idle ping...")
     results["latency"]["idle"] = ping(host, IDLE_PINGS)
 
     for name, flags, suffix, phase in TESTS[:-1]:
+        check_cancel(cancel)
         if name == "Up, simultaneous":
-            print("  Simultaneous upload and download, with ping...", flush=True)
+            log("  Simultaneous upload and download, with ping...")
         else:
-            print(f"  {name}{', with ping' if phase else ''}...", flush=True)
+            log(f"  {name}{', with ping' if phase else ''}...")
         if phase:
             end, results["latency"][phase] = iperf_with_ping(host, seconds, flags)
         else:
@@ -201,10 +221,11 @@ def measure_pass(host, seconds, internet_mbps=None):
             results["tcp"][name] = throughput(end, suffix)
 
     for direction, reverse in (("up", False), ("down", True)):
-        print(f"  UDP {UDP_RATE}bps {direction}, packet loss and jitter...", flush=True)
+        check_cancel(cancel)
+        log(f"  UDP {UDP_RATE}bps {direction}, packet loss and jitter...")
         results["udp"][direction] = udp(host, reverse)
     if internet_mbps:
-        results["real"] = measure_real(host, seconds, internet_mbps)
+        results["real"] = measure_real(host, seconds, internet_mbps, log, cancel)
     return results
 
 
@@ -220,15 +241,15 @@ def median_merge(passes):
     return first
 
 
-def measure(host, seconds, repeats=1, internet_mbps=None):
+def measure(host, seconds, repeats=1, internet_mbps=None, log=print, cancel=None):
     for command in ("ping", "iperf3"):
         if not shutil.which(command):
             raise RuntimeError(f"{command} is missing. On macOS, install iperf3 with brew install iperf3.")
-    print(f"Testing {host}. Keep the connection in place until the summary appears.", flush=True)
+    log(f"Testing {host}. Keep the connection in place until the summary appears.")
     passes = []
     for number in range(1, repeats + 1):
-        print(f"Pass {number} of {repeats}:", flush=True)
-        passes.append(measure_pass(host, seconds, internet_mbps))
+        log(f"Pass {number} of {repeats}:")
+        passes.append(measure_pass(host, seconds, internet_mbps, log, cancel))
     results = {"host": host, "seconds": seconds, "repeats": repeats, "internet_mbps": internet_mbps,
                **median_merge(passes)}
     if repeats > 1:
@@ -335,14 +356,14 @@ def link_warnings(label, link):
     return warnings
 
 
-def preflight(host, label):
+def preflight(host, label, log=print):
     """Quick checks before a long run. Returns (link details, list of warnings)."""
     link = link_details(host)
-    print(f"Traffic to {host} will use {link['interface'] or 'an unknown interface'}"
+    log(f"Traffic to {host} will use {link['interface'] or 'an unknown interface'}"
           + (f", {link['link']}" if link["link"] else "") + ".")
     if link["wifi"]:
         wifi = link["wifi"]
-        print(f"Wi-Fi: {wifi.get('phy') or '?'}, channel {wifi.get('channel') or '?'}, "
+        log(f"Wi-Fi: {wifi.get('phy') or '?'}, channel {wifi.get('channel') or '?'}, "
               f"signal {wifi.get('signal_dbm')} dBm, noise {wifi.get('noise_dbm')} dBm, "
               f"rate {wifi.get('tx_rate_mbps')} Mbps")
     warnings = link_warnings(label, link)
@@ -360,7 +381,7 @@ def preflight(host, label):
             "Power saving on the Mac, server, or MoCA adapters can cause this and slightly inflate results."
         )
     for warning in warnings:
-        print(f"Warning: {warning}")
+        log(f"Warning: {warning}")
     return link, warnings
 
 
@@ -449,7 +470,8 @@ def save_settings(settings):
     SETTINGS_PATH.write_text(json.dumps(settings, indent=2) + "\n")
 
 
-def run_test(label, server, seconds, repeats=1, notes="", link=None, internet_mbps=None):
+def run_test(label, server, seconds, repeats=1, notes="", link=None, internet_mbps=None,
+             log=print, cancel=None, show_table=True):
     if seconds < MIN_SECONDS:
         raise ValueError(f"Seconds must be at least {MIN_SECONDS} to allow time for the loaded ping.")
     if repeats < 1:
@@ -458,7 +480,7 @@ def run_test(label, server, seconds, repeats=1, notes="", link=None, internet_mb
         raise ValueError("Internet speed can't be negative. Use 0 to skip the real-life tests.")
     host = str(IPv4Address(server))
     if link is None:
-        link, _ = preflight(host, label)
+        link, _ = preflight(host, label, log)
     data = {
         "label": label,
         "timestamp": datetime.now().isoformat(timespec="seconds"),
@@ -466,12 +488,13 @@ def run_test(label, server, seconds, repeats=1, notes="", link=None, internet_mb
         "link": link["link"],
         "wifi": link["wifi"],
         "notes": notes,
-        **measure(host, seconds, repeats, internet_mbps or None),
+        **measure(host, seconds, repeats, internet_mbps or None, log, cancel),
     }
     path = save_result(data)
-    print()
-    table([data])
-    print(f"Saved {path.relative_to(SCRIPT_DIR)}")
+    if show_table:
+        print()
+        table([data])
+    log(f"Saved {path.relative_to(SCRIPT_DIR)}")
     return data
 
 
@@ -676,35 +699,45 @@ def table(results):
 
     print()
     print("Up means Mac to server. Lower latency, jitter and loss are better.")
-    capped = [r for r in results if any(GIGABIT_CAP_MBPS <= (get(r, "tcp", name, "mbps") or 0) <= 1000
-                                        for name, *_ in TESTS[:4])]
-    if len(capped) >= 2:
-        print(f"Note: {', '.join(r['label'] for r in capped)} reach the ~940 Mbps limit of gigabit Ethernet "
-              "in one-way tests, so those rows can't separate them. Compare the simultaneous, latency and UDP rows.")
-    if any("median_ms" not in (get(r, "latency", "idle") or {}) for r in results):
-        print("Note: n/a values come from results saved by an older version. Run those tests again to fill them in.")
+    for note in table_notes(results):
+        print(f"Note: {note}")
     for result in results:
         if result.get("notes"):
             print(f"Notes for {result['label']}: {result['notes']}")
 
 
+def table_notes(results):
+    notes = []
+    capped = [r for r in results if any(GIGABIT_CAP_MBPS <= (get(r, "tcp", name, "mbps") or 0) <= 1000
+                                        for name, *_ in TESTS[:4])]
+    if len(capped) >= 2:
+        notes.append(f"{', '.join(r['label'] for r in capped)} reach the ~940 Mbps limit of gigabit Ethernet "
+                     "in one-way tests, so those rows can't separate them. "
+                     "Compare the simultaneous, latency and UDP rows.")
+    if any("median_ms" not in (get(r, "latency", "idle") or {}) for r in results):
+        notes.append("n/a values come from results saved by an older version. Run those tests again to fill them in.")
+    return notes
+
+
 def compare(results):
     if len(results) < 2:
         raise ValueError("Pick at least two results to compare.")
-    setups = {(r["host"], r["seconds"]) for r in results}
-    if len(setups) > 1:
-        print("Warning: these runs used different servers or test durations:")
-        for r in results:
-            print(f"  {r['label']}: server {r['host']}, {r['seconds']} s")
-        print()
-    plans = {r.get("internet_mbps") for r in results if r.get("real")}
-    if len(plans) > 1:
-        print("Warning: the real-life tests used different internet plan speeds:")
-        for r in results:
-            if r.get("real"):
-                print(f"  {r['label']}: {r['internet_mbps']:g} Mbps")
+    for warning in compare_warnings(results):
+        print(f"Warning: {warning}")
         print()
     table(results)
+
+
+def compare_warnings(results):
+    """Differences in setup that make a comparison less fair."""
+    warnings = []
+    if len({(r["host"], r["seconds"]) for r in results}) > 1:
+        warnings.append("These runs used different servers or test durations:\n" + "\n".join(
+            f"  {r['label']}: server {r['host']}, {r['seconds']} s" for r in results))
+    if len({r.get("internet_mbps") for r in results if r.get("real")}) > 1:
+        warnings.append("The real-life tests used different internet plan speeds:\n" + "\n".join(
+            f"  {r['label']}: {r['internet_mbps']:g} Mbps" for r in results if r.get("real")))
+    return warnings
 
 
 def view(data):
@@ -813,10 +846,8 @@ def menu_run(settings):
         return
     settings.update(server=server, seconds=seconds, internet_mbps=internet_mbps)
     save_settings(settings)
-    seconds_per_pass = IDLE_PINGS * PING_INTERVAL + 5 * (seconds + WARMUP + 2) + 2 * (UDP_SECONDS + 2)
-    if internet_mbps:
-        seconds_per_pass += len(REAL_TESTS) * (seconds + WARMUP + 2) + STREAM_SECONDS + 2
-    input(f"About {repeats * seconds_per_pass / 60:.0f} minute(s). Press Enter to start (Ctrl-C to cancel)...")
+    minutes = estimate_seconds(seconds, repeats, internet_mbps) / 60
+    input(f"About {minutes:.0f} minute(s). Press Enter to start (Ctrl-C to cancel)...")
     try:
         run_test(label, server, seconds, repeats, notes, link, internet_mbps)
     except KeyboardInterrupt:
