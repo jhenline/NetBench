@@ -4,15 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>NetBench</title>
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=sort-filter">
   <script src="/vendor/chart.umd.min.js" defer></script>
-  <script src="/app.js" defer></script>
+  <script src="/app.js?v=sort-filter" defer></script>
 </head>
 <body>
   <header class="top">
     <h1>NetBench</h1>
     <nav aria-label="Sections">
       <a href="#run" data-tab="run">Run a test</a>
+      <a href="#drive" data-tab="drive">Drive test</a>
       <a href="#results" data-tab="results">Results</a>
       <a href="#compare" data-tab="compare">Compare</a>
     </nav>
@@ -71,6 +72,52 @@
       </div>
     </section>
 
+    <!-- Drive --------------------------------------------------------------->
+    <section id="tab-drive" class="tab" hidden>
+      <h2>Drive test</h2>
+      <p class="muted">Pick a local disk or mounted share. Each run writes, then reads, a temporary file for a few seconds and saves the average speed.</p>
+      <form id="drive-form" class="card form" autocomplete="off">
+        <label><span>Volume</span>
+          <select name="volume" required></select>
+        </label>
+        <label><span>Label</span>
+          <input name="label" required placeholder="internal, usb 1tb, film share…">
+        </label>
+        <label><span>Enclosure / dock <span class="muted">(optional)</span></span>
+          <input name="enclosure" placeholder="Sabrent EC-HD2B, Internal, …">
+        </label>
+        <label><span>Notes <span class="muted">(optional)</span></span>
+          <input name="notes" placeholder="USB-C cable, rear port">
+        </label>
+        <div class="row">
+          <label>Seconds per pass
+            <input name="seconds" type="number" min="3" max="30" step="1" required>
+            <small class="muted">Write, then read. Default is 5 seconds each.</small>
+          </label>
+        </div>
+        <p id="drive-hint" class="hint" hidden></p>
+        <div class="actions">
+          <button type="submit" id="drive-start">Start drive test</button>
+          <button type="button" id="drive-cancel" class="danger" hidden>Cancel</button>
+          <span id="drive-estimate" class="muted"></span>
+        </div>
+      </form>
+
+      <div id="drive-progress" class="card" hidden>
+        <div class="progress-head">
+          <strong id="drive-progress-state"></strong>
+          <span id="drive-progress-time" class="muted"></span>
+        </div>
+        <div class="bar" role="progressbar" aria-label="Drive test progress" aria-valuemin="0" aria-valuemax="100">
+          <div id="drive-progress-fill"></div>
+        </div>
+        <pre id="drive-log" aria-live="polite"></pre>
+        <p id="drive-progress-done" hidden></p>
+      </div>
+
+      <div id="drive-catalog"></div>
+    </section>
+
     <!-- Results -------------------------------------------------------------->
     <section id="tab-results" class="tab" hidden>
       <h2>Saved results</h2>
@@ -81,10 +128,15 @@
     <!-- Compare -------------------------------------------------------------->
     <section id="tab-compare" class="tab" hidden>
       <h2>Compare results</h2>
+      <div class="actions" style="margin-bottom:12px">
+        <button type="button" class="secondary" id="compare-lan" aria-pressed="true">Network</button>
+        <button type="button" class="secondary" id="compare-drives">Drives</button>
+      </div>
       <form id="compare-form" class="card">
-        <p class="muted">Tick two or more results. The baseline is the one the others are measured against.</p>
+        <p class="muted" id="compare-help">Tick two or more results. The baseline is the one the others are measured against.</p>
+        <div id="compare-tools"></div>
         <table class="picker">
-          <thead><tr><th scope="col">Include</th><th scope="col">Baseline</th><th scope="col">Label</th><th scope="col">Date</th><th scope="col">Link</th></tr></thead>
+          <thead><tr><th scope="col">Include</th><th scope="col">Baseline</th><th scope="col">Label</th><th scope="col">Date</th><th scope="col" id="compare-extra">Link</th></tr></thead>
           <tbody id="compare-picker"></tbody>
         </table>
         <div class="actions"><button type="submit">Compare</button></div>

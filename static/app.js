@@ -23,6 +23,24 @@ function get(obj, ...path) {
 const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const seriesColor = (index) => cssVar(`--series-${(index % MAX_SERIES) + 1}`);
 const when = (timestamp) => (timestamp ? timestamp.slice(0, 16).replace("T", " ") : "n/a");
+const formatHours = (hours) => (hours === null || hours === undefined
+  ? "n/a"
+  : `${Math.round(hours)} h (${(hours / 8766).toFixed(1)} years)`);
+
+function formatSize(bytes) {
+  if (bytes === null || bytes === undefined) return "n/a";
+  if (bytes >= 1e12) return `${(bytes / 1e12).toFixed(1)} TB`;
+  if (bytes >= 1e9) {
+    const value = bytes / 1e9;
+    return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} GB`;
+  }
+  return `${(bytes / 1e6).toFixed(0)} MB`;
+}
+
+function driveSize(row) {
+  return formatSize(row.size_bytes ?? row.drive_bytes ?? row.volume_bytes
+    ?? row.volume?.drive_bytes ?? row.volume?.volume_bytes);
+}
 
 function duration(seconds) {
   const s = Math.max(0, Math.round(seconds));
@@ -56,16 +74,28 @@ function toast(message) {
 
 // --------------------------------------------------------------------------- state and routing
 
-const state = { meta: null, settings: null, results: [], rerender: null };
+const state = { meta: null, settings: null, results: [], drives: [], volumes: [], compareKind: "lan", rerender: null };
 
 async function refreshResults() {
   state.results = await api("results");
   return state.results;
 }
 
+async function refreshDrives() {
+  state.drives = await api("drives");
+  return state.drives;
+}
+
+async function refreshVolumes() {
+  state.volumes = await api("volumes");
+  return state.volumes;
+}
+
 function currentRoute() {
-  const [tab, arg] = location.hash.replace(/^#/, "").split("/");
-  return { tab: ["run", "results", "compare"].includes(tab) ? tab : "run", arg: arg ? decodeURIComponent(arg) : "" };
+  const parts = location.hash.replace(/^#/, "").split("/").filter(Boolean);
+  const tab = ["run", "drive", "results", "compare"].includes(parts[0]) ? parts[0] : "run";
+  const arg = parts.slice(1).map(decodeURIComponent).join("/");
+  return { tab, arg };
 }
 
 async function route() {
@@ -79,6 +109,7 @@ async function route() {
   state.rerender = null;
   try {
     if (tab === "run") await showRun();
+    if (tab === "drive") await showDrive();
     if (tab === "results") await showResults(arg);
     if (tab === "compare") await showCompare(arg);
   } catch (error) {
@@ -196,9 +227,10 @@ async function cancelRun() {
 function renderStatus(status) {
   clearTimeout(pollTimer);
   const running = status.state === "running";
+  const driveRun = status.params && status.params.kind === "drive";
   $("#start").disabled = running;
   $("#check").disabled = running;
-  $("#cancel").hidden = !running;
+  $("#cancel").hidden = !running || driveRun;
   $("#cancel").disabled = status.cancelling;
   $("#cancel").textContent = status.cancelling ? "Cancelling after this step…" : "Cancel";
 
@@ -210,7 +242,7 @@ function renderStatus(status) {
   box.hidden = false;
   const label = status.params ? `“${status.params.label}”` : "";
   const titles = {
-    running: `Testing ${label}`,
+    running: driveRun ? `A drive test is running ${label}` : `Testing ${label}`,
     done: `Finished ${label}`,
     failed: `${label} failed`,
     cancelled: `Cancelled ${label}`,
@@ -219,7 +251,7 @@ function renderStatus(status) {
   const pct = status.state === "done" ? 100
     : Math.min(99, status.estimate ? (status.elapsed / status.estimate) * 100 : 0);
   $("#progress-fill").style.width = `${pct}%`;
-  $(".bar").setAttribute("aria-valuenow", Math.round(pct));
+  $("#progress .bar").setAttribute("aria-valuenow", Math.round(pct));
   $("#progress-time").textContent = running && status.estimate
     ? `${duration(status.elapsed)} elapsed, about ${duration(Math.max(0, status.estimate - status.elapsed))} left`
     : `${duration(status.elapsed)}`;
@@ -232,8 +264,10 @@ function renderStatus(status) {
   const done = $("#progress-done");
   done.hidden = running;
   if (status.state === "done" && status.slug) {
-    done.innerHTML = `<span class="ok">Saved.</span> <a href="#results/${encodeURIComponent(status.slug)}">View the result</a>`
-      + ` or <a href="#compare">compare it with others</a>.`;
+    const href = driveRun ? `#results/drive/${encodeURIComponent(status.slug)}` : `#results/${encodeURIComponent(status.slug)}`;
+    const compareHref = driveRun ? "#compare/drives" : "#compare";
+    done.innerHTML = `<span class="ok">Saved.</span> <a href="${href}">View the result</a>`
+      + ` or <a href="${compareHref}">compare it with others</a>.`;
     refreshResults().catch(() => {});
   } else if (status.state !== "running") {
     done.innerHTML = `<div class="${status.state === "cancelled" ? "note" : "error"}">${esc(status.error || "")}</div>`;
@@ -241,38 +275,731 @@ function renderStatus(status) {
   if (running) pollTimer = setTimeout(() => api("run").then(renderStatus).catch((e) => toast(e.message)), 1000);
 }
 
-// --------------------------------------------------------------------------- results tab
+// --------------------------------------------------------------------------- drive tab
 
-async function showResults(slug) {
-  const results = await refreshResults();
-  const list = $("#results-list");
-  if (!results.length) {
-    list.innerHTML = `<div class="card"><p>No saved results yet. <a href="#run">Run a test</a> to get started.</p></div>`;
-    $("#result-view").innerHTML = "";
-    return;
+let drivePollTimer = null;
+let driveFormReady = false;
+
+function driveEstimateSeconds(seconds) {
+  return seconds * 2 + 6;
+}
+
+function volumeLabel(volume) {
+  const media = volume.network ? "share" : volume.solid_state === true ? "SSD" : volume.solid_state === false ? "HDD" : "disk";
+  const size = formatSize(volume.drive_bytes ?? volume.volume_bytes);
+  const free = volume.free_bytes ? `${(volume.free_bytes / 1e9).toFixed(1)} GB free` : "";
+  return `${volume.name} · ${media}${size !== "n/a" ? ` · ${size}` : ""}${free ? ` · ${free}` : ""}`;
+}
+
+function driveValues() {
+  const form = $("#drive-form");
+  return {
+    label: form.label.value.trim(),
+    notes: form.notes.value.trim(),
+    enclosure: form.enclosure.value.trim(),
+    volume: form.volume.value,
+    seconds: Number(form.seconds.value),
+  };
+}
+
+function suggestedEnclosure(volume) {
+  if (!volume) return "";
+  if (volume.suggested_enclosure) return volume.suggested_enclosure;
+  if (volume.network || volume.id === "internal") return "";
+  return state.settings.drive_enclosure || "";
+}
+
+function fillEnclosure(volume, force = false) {
+  const form = $("#drive-form");
+  if (!force && form.enclosure.dataset.touched === "1") return;
+  form.enclosure.value = suggestedEnclosure(volume);
+}
+
+function smartSummary(smart) {
+  if (!smart) return "";
+  if (!smart.available) return smart.warning || "";
+  const bits = [];
+  if (smart.health) bits.push(`health ${smart.health}`);
+  if (smart.power_on_hours !== null && smart.power_on_hours !== undefined) {
+    bits.push(`power-on ${formatHours(smart.power_on_hours)}`);
   }
-  const rows = [...results].reverse().map((r) => `
-    <tr data-slug="${esc(r.slug)}" class="${r.slug === slug ? "selected" : ""}" tabindex="0">
-      <th scope="row"><a href="#results/${encodeURIComponent(r.slug)}">${esc(r.label)}</a></th>
-      <td>${esc(when(r.timestamp))}</td>
-      <td>${esc(r.link || r.interface || "")}</td>
-      <td>${esc(r.host || "")}, ${esc(r.seconds)} s</td>
-      <td>${esc(r.repeats)}</td>
-      <td>${r.internet_mbps ? `${esc(r.internet_mbps)} Mbps` : "-"}</td>
-    </tr>`).join("");
-  list.innerHTML = `<div class="card table-wrap"><table class="list">
-    <thead><tr><th scope="col">Label</th><th scope="col">Date</th><th scope="col">Link</th>
-      <th scope="col">Server, duration</th><th scope="col">Passes</th><th scope="col">Real-life plan</th></tr></thead>
-    <tbody>${rows}</tbody></table></div>`;
-  for (const row of list.querySelectorAll("tbody tr")) {
-    const open = () => { location.hash = `#results/${encodeURIComponent(row.dataset.slug)}`; };
+  if (smart.model) bits.push(smart.model);
+  if (smart.percentage_used !== null && smart.percentage_used !== undefined) {
+    bits.push(`${smart.percentage_used}% used`);
+  }
+  return bits.join(" · ");
+}
+
+function driveHintBase(volume) {
+  if (!volume) return "";
+  return volume.network
+    ? `Share speed at ${volume.mount}: this includes the network path, not just the NAS disks.`
+    : `Disk speed at ${volume.test_path}. A temporary file is written, then deleted.`;
+}
+
+function updateDriveHints() {
+  const v = driveValues();
+  const volume = state.volumes.find((item) => item.id === v.volume);
+  const hint = $("#drive-hint");
+  hint.hidden = !volume;
+  if (volume) hint.textContent = driveHintBase(volume) + (hint.dataset.smart ? ` ${hint.dataset.smart}` : "");
+  const ok = v.seconds >= state.meta.drive_min_seconds && v.seconds <= state.meta.drive_max_seconds;
+  $("#drive-estimate").textContent = ok ? `About ${duration(driveEstimateSeconds(v.seconds))}.` : "";
+}
+
+let smartPreviewToken = 0;
+async function refreshSmartPreview() {
+  const volume = state.volumes.find((item) => item.id === $("#drive-form").volume.value);
+  const hint = $("#drive-hint");
+  const token = ++smartPreviewToken;
+  hint.dataset.smart = "";
+  updateDriveHints();
+  if (!volume || volume.network) return;
+  try {
+    const preview = await api(`smart?volume=${encodeURIComponent(volume.id)}`);
+    if (token !== smartPreviewToken) return;
+    const summary = smartSummary(preview.smart);
+    const warnings = (preview.warnings || []).join(" ");
+    hint.dataset.smart = [summary ? `SMART: ${summary}.` : "", warnings].filter(Boolean).join(" ");
+  } catch (error) {
+    if (token !== smartPreviewToken) return;
+    hint.dataset.smart = `SMART preview unavailable (${error.message}).`;
+  }
+  updateDriveHints();
+}
+
+function fillVolumeSelect() {
+  const select = $("#drive-form").volume;
+  const current = select.value;
+  select.innerHTML = state.volumes.map((volume) =>
+    `<option value="${esc(volume.id)}">${esc(volumeLabel(volume))}</option>`).join("");
+  if ([...select.options].some((option) => option.value === current)) select.value = current;
+}
+
+const DRIVE_COLUMN_KEY = "netbench-drive-columns";
+const DRIVE_VIEW_KEY = "netbench-drive-view";
+const LAN_VIEW_KEY = "netbench-lan-view";
+const DEFAULT_DRIVE_VIEW = { query: "", kind: "", form: "", smart: "", sort: "write", dir: "desc" };
+const DEFAULT_LAN_VIEW = { query: "", link: "", sort: "date", dir: "desc" };
+const DRIVE_SORT_DESC = new Set(["write", "read", "size", "date", "power", "smart"]);
+const LAN_SORT_DESC = new Set(["date", "seconds"]);
+
+function driveKind(row) {
+  if (row.media) return row.media;
+  if (row.kind === "share") return "share";
+  const solid = (row.volume || {}).solid_state;
+  if (solid === true) return "SSD";
+  if (solid === false) return "HDD";
+  return "disk";
+}
+
+function driveVolumeName(row) {
+  const volume = row.volume;
+  if (volume && typeof volume === "object") return volume.name || "";
+  return volume || "";
+}
+
+function driveForm(row) {
+  return row.form_factor || (row.smart || {}).form_factor || "";
+}
+
+function driveFlagCount(row) {
+  return (row.warnings || []).length;
+}
+
+function loadView(key, defaults) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) || "null");
+    if (saved && typeof saved === "object") return { ...defaults, ...saved };
+  } catch { /* Keep the default view if the saved value is unreadable. */ }
+  return { ...defaults };
+}
+
+function saveView(key, view) {
+  localStorage.setItem(key, JSON.stringify(view));
+}
+
+function loadDriveView() {
+  const view = loadView(DRIVE_VIEW_KEY, DEFAULT_DRIVE_VIEW);
+  if (!driveColumns().some((column) => column.id === view.sort)) view.sort = DEFAULT_DRIVE_VIEW.sort;
+  if (view.dir !== "asc" && view.dir !== "desc") view.dir = DEFAULT_DRIVE_VIEW.dir;
+  return view;
+}
+
+function saveDriveView(view) {
+  saveView(DRIVE_VIEW_KEY, view);
+}
+
+function loadLanView() {
+  const view = loadView(LAN_VIEW_KEY, DEFAULT_LAN_VIEW);
+  if (!["label", "date", "link", "host", "seconds"].includes(view.sort)) view.sort = DEFAULT_LAN_VIEW.sort;
+  if (view.dir !== "asc" && view.dir !== "desc") view.dir = DEFAULT_LAN_VIEW.dir;
+  return view;
+}
+
+function saveLanView(view) {
+  saveView(LAN_VIEW_KEY, view);
+}
+
+function textMatch(query, values) {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return values.some((value) => String(value || "").toLowerCase().includes(needle));
+}
+
+function compareValues(left, right, dir) {
+  const emptyLeft = left === null || left === undefined || left === "";
+  const emptyRight = right === null || right === undefined || right === "";
+  if (emptyLeft && emptyRight) return 0;
+  if (emptyLeft) return 1;
+  if (emptyRight) return -1;
+  let result = 0;
+  if (typeof left === "number" && typeof right === "number") result = left - right;
+  else result = String(left).localeCompare(String(right), undefined, { numeric: true, sensitivity: "base" });
+  return dir === "desc" ? -result : result;
+}
+
+function driveSortValue(row, column) {
+  if (column === "label") return row.label || "";
+  if (column === "kind") return driveKind(row);
+  if (column === "form") return driveForm(row);
+  if (column === "write") return row.write_mbs;
+  if (column === "read") return row.read_mbs;
+  if (column === "size") return row.size_bytes ?? row.drive_bytes ?? row.volume_bytes ?? null;
+  if (column === "date") return row.timestamp || "";
+  if (column === "enclosure") return row.enclosure || "";
+  if (column === "power") return row.power_on_hours ?? (row.smart || {}).power_on_hours ?? null;
+  if (column === "smart") return driveFlagCount(row);
+  if (column === "volume") return driveVolumeName(row);
+  if (column === "model") return row.model || (row.smart || {}).model || "";
+  return "";
+}
+
+function visibleDrives(rows) {
+  const view = loadDriveView();
+  const filtered = rows.filter((row) => {
+    if (view.kind && driveKind(row) !== view.kind) return false;
+    if (view.form === "blank" && driveForm(row)) return false;
+    if (view.form && view.form !== "blank" && driveForm(row) !== view.form) return false;
+    if (view.smart === "flagged" && !driveFlagCount(row)) return false;
+    if (view.smart === "clean" && driveFlagCount(row)) return false;
+    return textMatch(view.query, [
+      row.label, driveKind(row), driveForm(row), driveVolumeName(row), row.enclosure,
+      row.model || (row.smart || {}).model, row.serial || (row.smart || {}).serial, row.notes,
+    ]);
+  });
+  return filtered.sort((left, right) => {
+    const result = compareValues(driveSortValue(left, view.sort), driveSortValue(right, view.sort), view.dir);
+    return result || String(left.label || "").localeCompare(String(right.label || ""), undefined, { sensitivity: "base" });
+  });
+}
+
+function visibleLan(rows) {
+  const view = loadLanView();
+  const filtered = rows.filter((row) => {
+    const link = row.link || row.interface || "";
+    if (view.link && link !== view.link) return false;
+    return textMatch(view.query, [row.label, link, row.host, row.notes, row.interface]);
+  });
+  return filtered.sort((left, right) => {
+    const value = (row) => {
+      if (view.sort === "label") return row.label || "";
+      if (view.sort === "date") return row.timestamp || "";
+      if (view.sort === "link") return row.link || row.interface || "";
+      if (view.sort === "host") return row.host || "";
+      if (view.sort === "seconds") return row.seconds;
+      return "";
+    };
+    const result = compareValues(value(left), value(right), view.dir);
+    return result || String(left.label || "").localeCompare(String(right.label || ""), undefined, { sensitivity: "base" });
+  });
+}
+
+function driveToolsHtml(shown, total) {
+  const view = loadDriveView();
+  const kinds = ["SSD", "HDD", "share", "disk"];
+  return `<div class="table-tools">
+    <label>Search
+      <input type="search" data-drive-tool="query" value="${esc(view.query)}" placeholder="Label, model, serial, volume…">
+    </label>
+    <label>Kind
+      <select data-drive-tool="kind">
+        <option value="">All</option>
+        ${kinds.map((kind) => `<option value="${kind}" ${view.kind === kind ? "selected" : ""}>${kind}</option>`).join("")}
+      </select>
+    </label>
+    <label>Form
+      <select data-drive-tool="form">
+        <option value="">All</option>
+        <option value='2.5"' ${view.form === '2.5"' ? "selected" : ""}>2.5"</option>
+        <option value='3.5"' ${view.form === '3.5"' ? "selected" : ""}>3.5"</option>
+        <option value="blank" ${view.form === "blank" ? "selected" : ""}>Blank</option>
+      </select>
+    </label>
+    <label>SMART
+      <select data-drive-tool="smart">
+        <option value="">All</option>
+        <option value="flagged" ${view.smart === "flagged" ? "selected" : ""}>Flagged</option>
+        <option value="clean" ${view.smart === "clean" ? "selected" : ""}>No flags</option>
+      </select>
+    </label>
+    <button type="button" class="ghost small" data-clear-drive-view>Clear</button>
+    <p class="muted count">${shown} of ${total}</p>
+  </div>`;
+}
+
+function lanToolsHtml(rows, shown) {
+  const view = loadLanView();
+  const links = [...new Set(rows.map((row) => row.link || row.interface || "").filter(Boolean))].sort();
+  return `<div class="table-tools">
+    <label>Search
+      <input type="search" data-lan-tool="query" value="${esc(view.query)}" placeholder="Label, link, server…">
+    </label>
+    <label>Link
+      <select data-lan-tool="link">
+        <option value="">All</option>
+        ${links.map((link) => `<option value="${esc(link)}" ${view.link === link ? "selected" : ""}>${esc(link)}</option>`).join("")}
+      </select>
+    </label>
+    <button type="button" class="ghost small" data-clear-lan-view>Clear</button>
+    <p class="muted count">${shown} of ${rows.length}</p>
+  </div>`;
+}
+
+function restoreToolFocus(root, attr, key, start) {
+  if (!key) return;
+  const field = root.querySelector(`[${attr}="${key}"]`);
+  if (!field) return;
+  field.focus();
+  if (start !== null && start !== undefined && field.setSelectionRange) field.setSelectionRange(start, start);
+}
+
+function bindDriveTools(root, rerender) {
+  for (const field of root.querySelectorAll("[data-drive-tool]")) {
+    const update = () => {
+      const view = loadDriveView();
+      view[field.dataset.driveTool] = field.value;
+      saveDriveView(view);
+      const start = field.selectionStart;
+      rerender();
+      restoreToolFocus(root, "data-drive-tool", field.dataset.driveTool, start);
+    };
+    field.addEventListener(field.tagName === "SELECT" ? "change" : "input", update);
+  }
+  const clear = root.querySelector("[data-clear-drive-view]");
+  if (clear) clear.addEventListener("click", () => {
+    const view = loadDriveView();
+    saveDriveView({ ...DEFAULT_DRIVE_VIEW, sort: view.sort, dir: view.dir });
+    rerender();
+  });
+}
+
+function bindLanTools(root, rerender) {
+  for (const field of root.querySelectorAll("[data-lan-tool]")) {
+    const update = () => {
+      const view = loadLanView();
+      view[field.dataset.lanTool] = field.value;
+      saveLanView(view);
+      const start = field.selectionStart;
+      rerender();
+      restoreToolFocus(root, "data-lan-tool", field.dataset.lanTool, start);
+    };
+    field.addEventListener(field.tagName === "SELECT" ? "change" : "input", update);
+  }
+  const clear = root.querySelector("[data-clear-lan-view]");
+  if (clear) clear.addEventListener("click", () => {
+    const view = loadLanView();
+    saveLanView({ ...DEFAULT_LAN_VIEW, sort: view.sort, dir: view.dir });
+    rerender();
+  });
+}
+
+function toggleDriveSort(column) {
+  const view = loadDriveView();
+  if (view.sort === column) view.dir = view.dir === "asc" ? "desc" : "asc";
+  else {
+    view.sort = column;
+    view.dir = DRIVE_SORT_DESC.has(column) ? "desc" : "asc";
+  }
+  saveDriveView(view);
+}
+
+function toggleLanSort(column) {
+  const view = loadLanView();
+  if (view.sort === column) view.dir = view.dir === "asc" ? "desc" : "asc";
+  else {
+    view.sort = column;
+    view.dir = LAN_SORT_DESC.has(column) ? "desc" : "asc";
+  }
+  saveLanView(view);
+}
+
+function driveColumns(options = {}) {
+  const speed = options.speed;
+  return [
+    { id: "label", label: "Label", text: true, cell: (row, index) => {
+      const baseline = options.compare && index === 0 ? ' <span class="muted">(baseline)</span>' : "";
+      const name = `${esc(row.label)}${baseline}`;
+      return options.link
+        ? `<a href="#results/drive/${encodeURIComponent(row.slug)}">${esc(row.label)}</a>`
+        : name;
+    } },
+    { id: "kind", label: "Kind", text: true, cell: (row) => esc(driveKind(row)) },
+    { id: "form", label: "Form", text: true, cell: (row) => esc(row.form_factor || (row.smart || {}).form_factor || "—") },
+    { id: "write", label: "Write", cell: (row, index) => (
+      speed ? speed(row.write_mbs, options.bestWrite, options.baseWrite, index) : fmt(row.write_mbs, 1)
+    ) },
+    { id: "read", label: "Read", cell: (row, index) => (
+      speed ? speed(row.read_mbs, options.bestRead, options.baseRead, index) : fmt(row.read_mbs, 1)
+    ) },
+    { id: "size", label: "Drive Size", cell: (row) => esc(driveSize(row)) },
+    { id: "date", label: "Date", cell: (row) => esc(when(row.timestamp)) },
+    { id: "enclosure", label: "Enclosure", text: true, cell: (row) => esc(row.enclosure || "—") },
+    { id: "power", label: "Power-on", text: true, help: "Total hours the drive has been powered. NetBench flags 5 years or more.", cell: (row) => esc(formatHours(
+      row.power_on_hours ?? (row.smart || {}).power_on_hours
+    )) },
+    { id: "smart", label: "SMART", text: true, help: "Drive health from SMART. A flag count means one or more saved readings need a look, such as CRC errors or long power-on time.", cell: (row) => {
+      const health = row.smart_health || (row.smart || {}).health || "n/a";
+      const flags = (row.warnings || []).length;
+      return esc(flags ? `${health} · ${flags} flag${flags === 1 ? "" : "s"}` : health);
+    } },
+    { id: "volume", label: "Volume", text: true, cell: (row) => esc(driveVolumeName(row)) },
+    { id: "model", label: "Model", text: true, cell: (row) => esc(row.model || (row.smart || {}).model || "n/a") },
+  ];
+}
+
+function loadDriveColumnOrder(known) {
+  let saved = [];
+  try {
+    saved = JSON.parse(localStorage.getItem(DRIVE_COLUMN_KEY) || "[]");
+  } catch { /* Keep the default order if the saved value is unreadable. */ }
+  if (!Array.isArray(saved)) saved = [];
+  const order = saved.filter((id) => known.includes(id));
+  for (const id of known) if (!order.includes(id)) order.push(id);
+  return order;
+}
+
+function saveDriveColumnOrder(order) {
+  localStorage.setItem(DRIVE_COLUMN_KEY, JSON.stringify(order));
+}
+
+function moveDriveColumn(from, to) {
+  const order = loadDriveColumnOrder(driveColumns().map((column) => column.id));
+  const fromIndex = order.indexOf(from);
+  const toIndex = order.indexOf(to);
+  if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return;
+  order.splice(fromIndex, 1);
+  order.splice(toIndex, 0, from);
+  saveDriveColumnOrder(order);
+}
+
+function resetDriveColumns() {
+  localStorage.removeItem(DRIVE_COLUMN_KEY);
+  route();
+}
+
+function orderedDriveColumns(options) {
+  const columns = driveColumns(options);
+  const byId = new Map(columns.map((column) => [column.id, column]));
+  return loadDriveColumnOrder(columns.map((column) => column.id)).map((id) => byId.get(id));
+}
+
+function driveTable(rows, options = {}) {
+  const columns = orderedDriveColumns(options);
+  const view = options.sortable ? loadDriveView() : null;
+  const head = columns.map((column) => {
+    const sortHint = options.sortable ? "Click to sort. Drag to reorder." : "Drag to reorder";
+    const help = column.help ? `${column.help} ${sortHint}` : sortHint;
+    const helpClass = column.help ? " help" : "";
+    const sorted = view && view.sort === column.id;
+    const aria = options.sortable ? ` aria-sort="${sorted ? (view.dir === "asc" ? "ascending" : "descending") : "none"}"` : "";
+    return `<th scope="col" draggable="true" data-col="${esc(column.id)}" class="${column.text ? "text" : ""}${helpClass}" title="${esc(help)}"${aria}>${esc(column.label)}</th>`;
+  }).join("");
+  const body = rows.length ? rows.map((row, index) => {
+    const href = options.link ? ` data-href="#results/drive/${encodeURIComponent(row.slug)}"` : "";
+    const selected = options.selected === row.slug ? " selected" : "";
+    const cells = columns.map((column, cellIndex) => {
+      const tag = cellIndex === 0 ? "th" : "td";
+      const scope = cellIndex === 0 ? ' scope="row"' : "";
+      return `<${tag}${scope} class="${column.text ? "text" : ""}">${column.cell(row, index)}</${tag}>`;
+    }).join("");
+    return `<tr data-slug="${esc(row.slug || "")}"${href} class="${selected.trim()}" tabindex="0">${cells}</tr>`;
+  }).join("") : `<tr><td colspan="${columns.length}">No drives match this search or filter.</td></tr>`;
+  return `<table class="list columns"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+function bindDriveRows(root) {
+  for (const row of root.querySelectorAll("tbody tr[data-href]")) {
+    const open = () => { location.hash = row.dataset.href; };
     row.addEventListener("click", (event) => { if (event.target.tagName !== "A") open(); });
     row.addEventListener("keydown", (event) => { if (event.key === "Enter") open(); });
+  }
+}
+
+let suppressDriveSort = false;
+
+function bindDriveColumnDrag(root) {
+  for (const header of root.querySelectorAll("thead th[data-col]")) {
+    header.addEventListener("dragstart", (event) => {
+      suppressDriveSort = true;
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", header.dataset.col);
+      header.classList.add("dragging");
+    });
+    header.addEventListener("dragend", () => {
+      header.classList.remove("dragging");
+      setTimeout(() => { suppressDriveSort = false; }, 0);
+    });
+    header.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      header.classList.add("drop-target");
+    });
+    header.addEventListener("dragleave", () => header.classList.remove("drop-target"));
+    header.addEventListener("drop", (event) => {
+      event.preventDefault();
+      header.classList.remove("drop-target");
+      moveDriveColumn(event.dataTransfer.getData("text/plain"), header.dataset.col);
+      route();
+    });
+  }
+  const reset = root.querySelector("[data-reset-columns]");
+  if (reset) reset.addEventListener("click", resetDriveColumns);
+}
+
+function bindDriveSort(root, rerender) {
+  for (const header of root.querySelectorAll("table.columns thead th[data-col][aria-sort]")) {
+    header.addEventListener("click", () => {
+      if (suppressDriveSort) return;
+      toggleDriveSort(header.dataset.col);
+      rerender();
+    });
+  }
+}
+
+function renderDriveCatalog() {
+  const box = $("#drive-catalog");
+  if (!state.drives.length) {
+    box.innerHTML = `<div class="card"><p>No saved drive results yet. Run a test to start the catalog.</p></div>`;
+    return;
+  }
+  const rows = visibleDrives(state.drives);
+  box.innerHTML = `<div class="card table-wrap">
+    <h3>Drive catalog</h3>
+    <p class="muted">Write and Read are MB/s. Click a column header to sort. Drag a header to reorder; the order is remembered.
+      <button type="button" class="ghost small" data-reset-columns>Reset columns</button></p>
+    ${driveToolsHtml(rows.length, state.drives.length)}
+    ${driveTable(rows, { link: true, sortable: true })}
+    <p class="muted"><a href="#compare/drives">Compare saved drives</a></p>
+  </div>`;
+  bindDriveRows(box);
+  bindDriveColumnDrag(box);
+  bindDriveSort(box, renderDriveCatalog);
+  bindDriveTools(box, renderDriveCatalog);
+}
+
+async function showDrive() {
+  const form = $("#drive-form");
+  await Promise.all([refreshVolumes(), refreshDrives()]);
+  fillVolumeSelect();
+  if (!driveFormReady) {
+    form.seconds.value = state.settings.drive_seconds || state.meta.drive_default_seconds;
+    form.seconds.min = state.meta.drive_min_seconds;
+    form.seconds.max = state.meta.drive_max_seconds;
+    form.addEventListener("input", updateDriveHints);
+    form.enclosure.addEventListener("input", () => { form.enclosure.dataset.touched = "1"; });
+    form.volume.addEventListener("change", () => {
+      const volume = state.volumes.find((item) => item.id === form.volume.value);
+      if (volume && !form.label.value.trim()) form.label.value = volume.name;
+      form.enclosure.dataset.touched = "";
+      fillEnclosure(volume, true);
+      refreshSmartPreview();
+    });
+    form.addEventListener("submit", startDriveRun);
+    $("#drive-cancel").addEventListener("click", cancelDriveRun);
+    driveFormReady = true;
+  }
+  if (!form.label.value.trim() && form.volume.value) {
+    const volume = state.volumes.find((item) => item.id === form.volume.value);
+    if (volume) form.label.value = volume.name;
+  }
+  fillEnclosure(state.volumes.find((item) => item.id === form.volume.value));
+  refreshSmartPreview();
+  renderDriveCatalog();
+  renderDriveStatus(await api("run"));
+}
+
+async function startDriveRun(event) {
+  event.preventDefault();
+  const body = driveValues();
+  try {
+    let status;
+    try {
+      status = await api("drive-run", { method: "POST", body });
+    } catch (error) {
+      if (error.status !== 409 || !/already exists/.test(error.message)) throw error;
+      if (!confirm(`${error.message}\nReplace it with this run?`)) return;
+      status = await api("drive-run", { method: "POST", body: { ...body, replace: true } });
+    }
+    state.settings = { ...state.settings, drive_seconds: body.seconds,
+      drive_enclosure: body.enclosure && body.enclosure !== "Internal" ? body.enclosure : state.settings.drive_enclosure };
+    renderDriveStatus(status);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function cancelDriveRun() {
+  try {
+    renderDriveStatus(await api("run/cancel", { method: "POST", body: {} }));
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function renderDriveStatus(status) {
+  clearTimeout(drivePollTimer);
+  const running = status.state === "running";
+  const driveRun = Boolean(status.params && status.params.kind === "drive");
+  $("#drive-start").disabled = running;
+  $("#drive-cancel").hidden = !running || !driveRun;
+  $("#drive-cancel").disabled = status.cancelling;
+  $("#drive-cancel").textContent = status.cancelling ? "Cancelling after this step…" : "Cancel";
+
+  const box = $("#drive-progress");
+  if (status.state === "idle" || (!driveRun && !running)) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  if (!driveRun) {
+    $("#drive-progress-state").textContent = "A network test is running";
+    $("#drive-progress-time").textContent = "";
+    $("#drive-progress-fill").style.width = "0%";
+    $("#drive-log").textContent = "Wait for the network test to finish, or cancel it from Run a test.";
+    $("#drive-progress-done").hidden = true;
+    drivePollTimer = setTimeout(() => api("run").then(renderDriveStatus).catch((e) => toast(e.message)), 1000);
+    return;
+  }
+
+  const label = status.params ? `“${status.params.label}”` : "";
+  const titles = {
+    running: `Testing ${label}`,
+    done: `Finished ${label}`,
+    failed: `${label} failed`,
+    cancelled: `Cancelled ${label}`,
+  };
+  $("#drive-progress-state").textContent = titles[status.state] || status.state;
+  const pct = status.state === "done" ? 100
+    : Math.min(99, status.estimate ? (status.elapsed / status.estimate) * 100 : 0);
+  $("#drive-progress-fill").style.width = `${pct}%`;
+  box.querySelector(".bar").setAttribute("aria-valuenow", Math.round(pct));
+  $("#drive-progress-time").textContent = running && status.estimate
+    ? `${duration(status.elapsed)} elapsed, about ${duration(Math.max(0, status.estimate - status.elapsed))} left`
+    : `${duration(status.elapsed)}`;
+
+  const log = $("#drive-log");
+  const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+  log.textContent = status.log.join("\n");
+  if (atBottom) log.scrollTop = log.scrollHeight;
+
+  const done = $("#drive-progress-done");
+  done.hidden = running;
+  if (status.state === "done" && status.slug) {
+    done.innerHTML = `<span class="ok">Saved.</span> <a href="#results/drive/${encodeURIComponent(status.slug)}">View the result</a>`
+      + ` or <a href="#compare/drives">compare drives</a>.`;
+    refreshDrives().then(renderDriveCatalog).catch(() => {});
+  } else if (status.state !== "running") {
+    done.innerHTML = `<div class="${status.state === "cancelled" ? "note" : "error"}">${esc(status.error || "")}</div>`;
+  }
+  if (running) drivePollTimer = setTimeout(() => api("run").then(renderDriveStatus).catch((e) => toast(e.message)), 1000);
+}
+
+// --------------------------------------------------------------------------- results tab
+
+function lanSortHeader(id, label, extraClass = "") {
+  const view = loadLanView();
+  const sorted = view.sort === id;
+  const aria = sorted ? (view.dir === "asc" ? "ascending" : "descending") : "none";
+  return `<th scope="col" class="sortable ${extraClass}" data-lan-sort="${id}" aria-sort="${aria}" title="Click to sort">${label}</th>`;
+}
+
+function renderResultsList(slug) {
+  const results = state.results;
+  const drives = state.drives;
+  const driveSlug = slug.startsWith("drive/") ? slug.slice(6) : "";
+  const lanSlug = driveSlug ? "" : slug;
+  const list = $("#results-list");
+  if (!results.length && !drives.length) {
+    list.innerHTML = `<div class="card"><p>No saved results yet. <a href="#run">Run a network test</a> or <a href="#drive">a drive test</a> to get started.</p></div>`;
+    return;
+  }
+  const driveRows = visibleDrives(drives);
+  const lanVisible = visibleLan(results);
+  const lanRows = lanVisible.map((r) => `
+    <tr data-href="#results/${encodeURIComponent(r.slug)}" class="${r.slug === lanSlug ? "selected" : ""}" tabindex="0">
+      <th scope="row"><a href="#results/${encodeURIComponent(r.slug)}">${esc(r.label)}</a></th>
+      <td>${esc(when(r.timestamp))}</td>
+      <td class="text">${esc(r.link || r.interface || "")}</td>
+      <td class="text">${esc(r.host || "")}</td>
+      <td>${esc(r.seconds)} s</td>
+    </tr>`);
+  list.innerHTML = `
+    ${drives.length ? `<div class="card table-wrap">
+      <h3>Drive results</h3>
+      <p class="muted">Write and Read are MB/s. Click a column header to sort. Drag a header to reorder; the order is remembered.
+        <button type="button" class="ghost small" data-reset-columns>Reset columns</button></p>
+      ${driveToolsHtml(driveRows.length, drives.length)}
+      ${driveTable(driveRows, { link: true, selected: driveSlug, sortable: true })}
+    </div>` : ""}
+    ${results.length ? `<div class="card table-wrap">
+      <h3>Network results</h3>
+      ${lanToolsHtml(results, lanVisible.length)}
+      <table class="list">
+        <thead><tr>
+          ${lanSortHeader("label", "Label")}
+          ${lanSortHeader("date", "Date")}
+          ${lanSortHeader("link", "Link", "text")}
+          ${lanSortHeader("host", "Server", "text")}
+          ${lanSortHeader("seconds", "Duration")}
+        </tr></thead>
+        <tbody>${lanRows.join("") || `<tr><td colspan="5">No network results match this search or filter.</td></tr>`}</tbody>
+      </table>
+    </div>` : ""}`;
+  bindDriveRows(list);
+  bindDriveColumnDrag(list);
+  bindDriveSort(list, () => renderResultsList(slug));
+  bindDriveTools(list, () => renderResultsList(slug));
+  bindLanTools(list, () => renderResultsList(slug));
+  for (const header of list.querySelectorAll("[data-lan-sort]")) {
+    header.addEventListener("click", () => {
+      toggleLanSort(header.dataset.lanSort);
+      renderResultsList(slug);
+    });
+  }
+  for (const row of list.querySelectorAll("tbody tr[data-href^='#results/']:not([data-href*='/drive/'])")) {
+    const open = () => { location.hash = row.dataset.href; };
+    row.addEventListener("click", (event) => { if (event.target.tagName !== "A") open(); });
+    row.addEventListener("keydown", (event) => { if (event.key === "Enter") open(); });
+  }
+}
+
+async function showResults(slug) {
+  await Promise.all([refreshResults(), refreshDrives()]);
+  const driveSlug = slug.startsWith("drive/") ? slug.slice(6) : "";
+  renderResultsList(slug);
+  if (!state.results.length && !state.drives.length) {
+    $("#result-view").innerHTML = "";
+    return;
   }
 
   const view = $("#result-view");
   if (!slug) {
     view.innerHTML = `<p class="muted">Pick a result to see its charts and numbers.</p>`;
+    return;
+  }
+  if (driveSlug) {
+    await showDriveResult(driveSlug);
     return;
   }
   const detail = await api(`results/${encodeURIComponent(slug)}`);
@@ -314,6 +1041,44 @@ async function showResults(slug) {
   draw();
 }
 
+async function showDriveResult(slug) {
+  const view = $("#result-view");
+  const detail = await api(`drives/${encodeURIComponent(slug)}`);
+  const data = detail.result;
+  const volume = data.volume || {};
+  view.innerHTML = `
+    <div class="card">
+      <div class="report-head">
+        <div>
+          <h2>${esc(data.label)}</h2>
+          <p class="muted">${esc(when(data.timestamp))} · ${esc(volume.name || "unknown volume")}
+            · ${esc(volume.mount || "")} · ${esc(data.kind === "share" ? "share speed" : "disk speed")}
+            · ${esc(data.seconds)} s per pass${data.enclosure ? ` · ${esc(data.enclosure)}` : ""}</p>
+          ${smartSummary(data.smart) ? `<p>SMART: ${esc(smartSummary(data.smart))}</p>` : ""}
+          ${data.notes ? `<p>Notes: ${esc(data.notes)}</p>` : ""}
+        </div>
+        <div class="actions">
+          <a href="#compare/drives">Compare…</a>
+          <button type="button" class="secondary small" data-action="rename">Rename</button>
+          <button type="button" class="secondary small" data-action="enclosure">Edit enclosure</button>
+          <button type="button" class="secondary small" data-action="notes">Edit notes</button>
+          <button type="button" class="danger small" data-action="delete">Delete</button>
+        </div>
+      </div>
+    </div>
+    <div id="single-report"></div>`;
+  view.querySelector("[data-action=rename]").addEventListener("click", () => editDrive(slug, "label", data.label));
+  view.querySelector("[data-action=enclosure]").addEventListener("click", () => editDrive(slug, "enclosure", data.enclosure || ""));
+  view.querySelector("[data-action=notes]").addEventListener("click", () => editDrive(slug, "notes", data.notes || ""));
+  view.querySelector("[data-action=delete]").addEventListener("click", () => deleteDrive(slug, data.label));
+  const draw = () => {
+    destroyCharts();
+    renderDriveReport($("#single-report"), { results: [data], summary: detail.summary, warnings: detail.warnings || [] });
+  };
+  state.rerender = draw;
+  draw();
+}
+
 async function editResult(slug, field, current) {
   const value = prompt(field === "label" ? "New label" : "Notes", current);
   if (value === null || (field === "label" && !value.trim())) return;
@@ -337,26 +1102,81 @@ async function deleteResult(slug, label) {
   }
 }
 
+async function editDrive(slug, field, current) {
+  const prompts = { label: "New label", notes: "Notes", enclosure: "Enclosure / dock" };
+  const value = prompt(prompts[field] || field, current);
+  if (value === null || (field === "label" && !value.trim())) return;
+  try {
+    const result = await api(`drives/${encodeURIComponent(slug)}`, { method: "PATCH", body: { [field]: value } });
+    if (result.slug !== slug) location.hash = `#results/drive/${encodeURIComponent(result.slug)}`;
+    else route();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function deleteDrive(slug, label) {
+  if (!confirm(`Delete “${label}”? This can't be undone.`)) return;
+  try {
+    await api(`drives/${encodeURIComponent(slug)}`, { method: "DELETE" });
+    toast(`Deleted “${label}”.`);
+    location.hash = "#results";
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
 // --------------------------------------------------------------------------- compare tab
 
 let compareFormReady = false;
 async function showCompare(arg) {
-  const results = await refreshResults();
-  const picked = arg ? arg.split(",") : [];
+  const driveMode = arg === "drives" || arg.startsWith("drives/");
+  state.compareKind = driveMode ? "drives" : "lan";
+  $("#compare-lan").setAttribute("aria-pressed", driveMode ? "false" : "true");
+  $("#compare-drives").setAttribute("aria-pressed", driveMode ? "true" : "false");
+  $("#compare-help").textContent = driveMode
+    ? "Tick two or more drive results. The baseline is the one the others are measured against."
+    : "Tick two or more results. The baseline is the one the others are measured against.";
+  $("#compare-extra").textContent = driveMode ? "Write / read" : "Link";
+
+  const picked = driveMode
+    ? (arg.startsWith("drives/") ? arg.slice(7).split(",").filter(Boolean) : [])
+    : (arg ? arg.split(",") : []);
   const baseline = picked[0] || "";
-  $("#compare-picker").innerHTML = results.length ? [...results].reverse().map((r) => `
+  const rows = driveMode ? await refreshDrives() : await refreshResults();
+  const paintPicker = (included = picked, base = baseline) => {
+    const visible = driveMode ? visibleDrives(rows) : visibleLan(rows);
+    const visibleSlugs = new Set(visible.map((row) => row.slug));
+    const shown = [...visible, ...rows.filter((row) => included.includes(row.slug) && !visibleSlugs.has(row.slug))];
+    $("#compare-tools").innerHTML = driveMode
+      ? driveToolsHtml(visible.length, rows.length)
+      : lanToolsHtml(rows, visible.length);
+    $("#compare-picker").innerHTML = shown.length ? shown.map((r) => `
     <tr>
       <td><input type="checkbox" name="include" value="${esc(r.slug)}" aria-label="Include ${esc(r.label)}"
-        ${picked.includes(r.slug) ? "checked" : ""}></td>
+        ${included.includes(r.slug) ? "checked" : ""}></td>
       <td><input type="radio" name="baseline" value="${esc(r.slug)}" aria-label="Use ${esc(r.label)} as baseline"
-        ${r.slug === baseline ? "checked" : ""}></td>
+        ${r.slug === base ? "checked" : ""}></td>
       <td>${esc(r.label)}</td>
       <td>${esc(when(r.timestamp))}</td>
-      <td>${esc(r.link || r.interface || "")}</td>
-    </tr>`).join("") : `<tr><td colspan="5">No saved results yet.</td></tr>`;
+      <td>${driveMode ? `${fmt(r.write_mbs, 1)} / ${fmt(r.read_mbs, 1)} MB/s` : esc(r.link || r.interface || "")}</td>
+    </tr>`).join("") : `<tr><td colspan="5">${rows.length ? "No results match this search or filter." : "No saved results yet."}</td></tr>`;
+    const tools = $("#compare-tools");
+    const rerenderPicker = () => {
+      const form = $("#compare-form");
+      const nextIncluded = [...form.querySelectorAll("input[name=include]:checked")].map((input) => input.value);
+      const nextBase = form.querySelector("input[name=baseline]:checked")?.value || nextIncluded[0] || "";
+      paintPicker(nextIncluded, nextBase);
+    };
+    if (driveMode) bindDriveTools(tools, rerenderPicker);
+    else bindLanTools(tools, rerenderPicker);
+  };
+  paintPicker();
 
   const form = $("#compare-form");
   if (!compareFormReady) {
+    $("#compare-lan").addEventListener("click", () => { location.hash = "#compare"; });
+    $("#compare-drives").addEventListener("click", () => { location.hash = "#compare/drives"; });
     form.addEventListener("change", (event) => {
       // Ticking a baseline includes it; the first included result becomes the baseline by default.
       if (event.target.name === "baseline") {
@@ -375,7 +1195,8 @@ async function showCompare(arg) {
       if (included.length < 2) return toast("Tick at least two results.");
       if (included.length > MAX_SERIES) return toast(`Compare at most ${MAX_SERIES} results at a time.`);
       const ordered = [base, ...included.filter((s) => s !== base)];
-      location.hash = `#compare/${ordered.map(encodeURIComponent).join(",")}`;
+      const prefix = state.compareKind === "drives" ? "#compare/drives/" : "#compare/";
+      location.hash = `${prefix}${ordered.map(encodeURIComponent).join(",")}`;
     });
     compareFormReady = true;
   }
@@ -383,6 +1204,13 @@ async function showCompare(arg) {
   const view = $("#compare-view");
   if (picked.length < 2) {
     view.innerHTML = "";
+    return;
+  }
+  if (driveMode) {
+    const data = await api(`compare-drives?slugs=${picked.map(encodeURIComponent).join(",")}`);
+    const draw = () => { destroyCharts(); renderDriveReport(view, data, { compare: true }); };
+    state.rerender = draw;
+    draw();
     return;
   }
   const data = await api(`compare?slugs=${picked.map(encodeURIComponent).join(",")}`);
@@ -462,6 +1290,129 @@ function summaryTable(results, summary) {
 function singleSummary(summary) {
   return `<div class="card table-wrap"><h3>Summary</h3><table><tbody>${summary.map((row) =>
     `<tr><th scope="row">${esc(row.label)}</th><td>${summaryCell(row, 0)}</td></tr>`).join("")}</tbody></table></div>`;
+}
+
+function driveSummaryTable(results, options = {}) {
+  const writes = results.map((r) => r.write_mbs);
+  const reads = results.map((r) => r.read_mbs);
+  const bestWrite = Math.max(...writes.filter((v) => v !== null && v !== undefined));
+  const bestRead = Math.max(...reads.filter((v) => v !== null && v !== undefined));
+  const speed = (value, best, base, index) => {
+    let html = `<span class="${results.length > 1 && value === best ? "best" : ""}">${fmt(value, 1)}</span>`;
+    if (index && value !== null && base) {
+      const change = Math.round(((value - base) / base) * 100);
+      if (change) html += `<span class="delta">${change > 0 ? "+" : ""}${change}%</span>`;
+    }
+    return html;
+  };
+  return `<div class="card table-wrap">
+    <h3>Summary</h3>
+    <p class="muted">${results.length > 1
+      ? `★ marks the best. Percentages are the change from the baseline (${esc(results[0].label)}).`
+      : "Write and Read are MB/s."} Drag a column header to reorder.
+      <button type="button" class="ghost small" data-reset-columns>Reset columns</button></p>
+    ${driveTable(results, {
+      compare: options.compare,
+      speed,
+      bestWrite,
+      bestRead,
+      baseWrite: results[0].write_mbs,
+      baseRead: results[0].read_mbs,
+    })}
+  </div>`;
+}
+
+function renderDriveReport(root, data, options = {}) {
+  const { results } = data;
+  const multi = results.length > 1;
+  const legend = multi ? `<div class="legend">${results.map((r, i) =>
+    `<span><span class="swatch" style="background:${seriesColor(i)}"></span>${esc(r.label)}${
+      i === 0 && options.compare ? ' <span class="muted">(baseline)</span>' : ""}</span>`).join("")}</div>` : "";
+  const spec = {
+    title: "Sequential speed",
+    subtitle: "MB/s, higher is better. One timed write, then one timed read.",
+    unit: "MB/s", decimals: 1,
+    categories: ["Write", "Read"],
+    value: (r, name) => name === "Write" ? r.write_mbs : r.read_mbs,
+  };
+  root.innerHTML = `
+    ${(data.warnings || []).map((w) => `<div class="warning">${esc(w)}</div>`).join("")}
+    ${driveSummaryTable(results, options)}
+    ${legend}
+    <div class="charts">
+      <figure class="card chart-card">
+        <header>
+          <h3>${esc(spec.title)}</h3>
+          <button type="button" class="ghost small" data-png="0" aria-label="Download ${esc(spec.title)} as PNG">PNG</button>
+        </header>
+        <p class="muted">${esc(spec.subtitle)}</p>
+        <div class="chart-box"><canvas role="img" aria-label="${esc(spec.title)}. The numbers are in the table below."></canvas></div>
+      </figure>
+    </div>
+    <details class="card table-view">
+      <summary>All numbers</summary>
+      <div class="table-wrap">${driveDetailTable(results)}</div>
+      <p class="muted">Share results include the network path, not just the NAS disks.</p>
+    </details>`;
+  const canvas = root.querySelector("canvas");
+  if (canvas) charts.push(drawChart(canvas, spec, results));
+  root.querySelector("[data-png]").addEventListener("click", () => downloadPng(root.querySelector(".chart-card"), spec));
+  bindDriveColumnDrag(root);
+}
+
+const SMART_HELP = {
+  Health: "Overall SMART pass or fail from the drive. A fail means the drive considers itself unhealthy.",
+  Model: "Drive model reported by SMART.",
+  Serial: "Drive serial number, useful when two disks have the same model.",
+  "Power-on time": "Total hours the drive has been powered. NetBench flags 5 years or more.",
+  "Power cycles": "How many times the drive has been powered on.",
+  "Reallocated / pending / uncorrectable": "Reallocated: sectors already remapped. Pending: sectors waiting to be remapped. Uncorrectable: reads that could not be recovered. Any value above 0 is flagged.",
+  "CRC errors": "Interface CRC errors, usually from the USB cable, dock, or a loose SATA connection. Any value above 0 is flagged. Reseat the drive and retest if the count stays small.",
+  "Load cycles": "How many times the heads parked. Many WD Red drives are rated for 300,000 to 600,000. NetBench flags 300,000 or more.",
+  "SSD used / spare %": "NVMe wear used and remaining spare capacity. Flagged at 90% used or spare below 100%.",
+  "SSD written (TB)": "Total terabytes written, from the NVMe data-units-written counter.",
+};
+
+function driveDetailTable(results) {
+  const head = `<thead><tr><th scope="col"></th>${results.map((r) => `<th scope="col">${esc(r.label)}</th>`).join("")}</tr></thead>`;
+  const section = (title) => `<tr class="section"><th colspan="${results.length + 1}">${esc(title)}</th></tr>`;
+  const row = (label, cell, help) => {
+    const hint = help || SMART_HELP[label];
+    const labelHtml = hint
+      ? `<span class="help" tabindex="0" title="${esc(hint)}">${esc(label)}</span>`
+      : esc(label);
+    return `<tr><th scope="row">${labelHtml}</th>${results.map((r, i) => `<td>${cell(r, i)}</td>`).join("")}</tr>`;
+  };
+  const volume = (r) => r.volume || {};
+  return `<table>${head}<tbody>
+    ${section("Volume")}
+    ${row("Date", (r) => esc(when(r.timestamp)))}
+    ${row("Name", (r) => esc(volume(r).name || "n/a"))}
+    ${row("Mount", (r) => esc(volume(r).mount || "n/a"))}
+    ${row("Kind", (r) => esc(r.kind === "share" ? "share" : volume(r).solid_state === true ? "SSD" : volume(r).solid_state === false ? "HDD" : "disk"))}
+    ${row("Form", (r) => esc((r.smart || {}).form_factor || "—"))}
+    ${row("Drive Size", (r) => esc(driveSize(r)))}
+    ${row("Volume Size", (r) => esc(formatSize(volume(r).volume_bytes)))}
+    ${row("Enclosure", (r) => esc(r.enclosure || "—"))}
+    ${row("Filesystem", (r) => esc(volume(r).filesystem || "n/a"))}
+    ${row("Seconds per pass", (r) => esc(r.seconds))}
+    ${row("Cache bypass", (r) => r.cache_bypass ? "yes" : "no")}
+    ${section("Sequential speed (MB/s)")}
+    ${row("Write", (r) => fmt(r.write_mbs, 1))}
+    ${row("Read", (r) => fmt(r.read_mbs, 1))}
+    ${section("SMART")}
+    ${row("Health", (r) => esc((r.smart || {}).health || "n/a"))}
+    ${row("Model", (r) => esc((r.smart || {}).model || "n/a"))}
+    ${row("Serial", (r) => esc((r.smart || {}).serial || "n/a"))}
+    ${row("Power-on time", (r) => esc(formatHours((r.smart || {}).power_on_hours)))}
+    ${row("Power cycles", (r) => fmt((r.smart || {}).power_cycle_count, 0))}
+    ${row("Reallocated / pending / uncorrectable", (r) => ["reallocated_sectors", "pending_sectors", "uncorrectable_sectors"]
+      .map((key) => fmt((r.smart || {})[key], 0)).join(" / "))}
+    ${row("CRC errors", (r) => fmt((r.smart || {}).crc_errors, 0))}
+    ${row("Load cycles", (r) => fmt((r.smart || {}).load_cycle_count, 0))}
+    ${row("SSD used / spare %", (r) => `${fmt((r.smart || {}).percentage_used, 0)} / ${fmt((r.smart || {}).available_spare, 0)}`)}
+    ${row("SSD written (TB)", (r) => fmt((r.smart || {}).data_written_tb, 1))}
+  </tbody></table>`;
 }
 
 function chartSpecs(results, hasReal) {

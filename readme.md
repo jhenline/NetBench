@@ -2,9 +2,11 @@
 
 Use [lan_test.py](lan_test.py) to compare LAN connections from the same Mac: direct Ethernet, a pair of MoCA adapters (such as the ScreenBeam ECB7250), Wi-Fi, or anything else. Each run measures throughput, latency under load, jitter and packet loss, and is saved under a name you choose. You can then compare any two or more saved runs side by side.
 
+The same tool can catalog short sequential speed tests for local drives and mounted shares, then compare those saved results so slower volumes are easy to spot.
+
 ## Setup
 
-- **Client (Mac)** — Python 3.7 or later (3.10 or later for the web interface), `ping`, and `iperf3`. If you use Homebrew, install `iperf3` with `brew install iperf3`. The script uses the Python standard library.
+- **Client (Mac)** — Python 3.7 or later (3.10 or later for the web interface), `ping`, and `iperf3`. If you use Homebrew, install `iperf3` with `brew install iperf3`. The script uses the Python standard library. For drive tests, install `smartmontools` with `brew install smartmontools` so NetBench can record SMART details such as power-on hours. Without it, drive tests still run and only the basic macOS health status is saved.
 - **Server (Linux)** — A wired machine running `iperf3`. On Debian or Ubuntu, install it with `sudo apt install iperf3`. Start `iperf3 -s` and leave it running for all tests. The default port is 5201 (TCP and UDP).
 
 | Run | Connection from the Mac to the switch |
@@ -29,18 +31,21 @@ A short coax cable gives you a baseline for the MoCA adapter pair. Use the wall 
 python3 web.py
 ```
 
-This opens NetBench in your browser at `http://127.0.0.1:8765/`. It has three tabs:
+This opens NetBench in your browser at `http://127.0.0.1:8765/`. It has four tabs:
 
 - **Run a test**: the same settings as the menu, plus a **Check connection** button that runs the pre-flight checks. During a run you see a live log, the elapsed time and about how long is left. **Cancel** stops after the step that's running, and nothing is saved.
-- **Results**: every saved run. Open one to see its summary, charts and all its numbers, and to rename it, edit its notes or delete it. For multi-pass runs it also charts each pass.
-- **Compare**: tick two or more results (up to 8) and pick a baseline. You get the summary table (★ marks the best, with % change from the baseline and good/fair/poor badges) and charts:
+- **Drive test**: pick a writable volume, give the result a name, note the enclosure or dock, and run a short sequential write then read. The catalog under the form lists saved drives with Kind, Form, Write, Read, Drive Size, enclosure, model and power-on hours. Search by label, model, serial or volume, filter by Kind, Form or SMART flags, and click a column header to sort. The default sort is fastest write first.
+- **Results**: saved drive results and network runs in separate tables. Drive results use the same columns, search, filters and sort as the catalog. Network results can be searched and filtered by link, and sorted by clicking a column header. Drag a drive column header to reorder them; the browser remembers that order. Open one to see its summary, charts and all its numbers, and to rename it, edit its notes or delete it. For multi-pass network runs it also charts each pass.
+- **Compare**: switch between **Network** and **Drives**. Search or filter the picker, then tick two or more results (up to 8) and pick a baseline. For network results you get the summary table (★ marks the best, with % change from the baseline and good/fair/poor badges) and charts:
   - TCP throughput
   - Latency, with the median as the bar and a whisker up to the 95th percentile
   - UDP jitter
   - UDP packet loss
   - For runs that include the real-life tests: real-life throughput and latency
 
-  Each chart has a **PNG** button. **All numbers** opens the full table. The address bar keeps the comparison (for example `#compare/ethernet,moca`), so you can bookmark it.
+  Each chart has a **PNG** button. **All numbers** opens the full table. The address bar keeps the comparison (for example `#compare/ethernet,moca` or `#compare/drives/internal,usb-1tb`), so you can bookmark it.
+
+Drive compare charts write and read speed in MB/s and marks the fastest result.
 
 The page follows your system's light or dark setting; the button at the top right overrides it. The web interface and the command line share the same `results/` folder and settings.
 
@@ -64,6 +69,10 @@ LAN tester - 3 saved result(s), server 192.168.1.148, 15 s
  4) View one result
  5) Rename / edit notes / delete a result
  6) Settings (server, seconds, internet speed)
+ 7) List volumes
+ 8) Run a drive test
+ 9) List drive results
+10) Compare drive results
  0) Quit
 ```
 
@@ -97,6 +106,13 @@ python3 lan_test.py list
 python3 lan_test.py view wifi-upstairs
 python3 lan_test.py compare                         # all saved results
 python3 lan_test.py compare ethernet moca wifi-upstairs   # ethernet is the baseline
+python3 lan_test.py volumes
+python3 lan_test.py drive "usb 1tb" /Volumes/1tb --enclosure "Sabrent EC-HD2B"
+python3 lan_test.py drive internal "Macintosh HD" --enclosure Internal --notes "built-in SSD"
+python3 lan_test.py drive "film share" film
+python3 lan_test.py list-drives
+python3 lan_test.py compare-drives                  # all saved drive results
+python3 lan_test.py compare-drives internal "usb 1tb" "film share"
 ```
 
 ## What each run measures
@@ -157,9 +173,36 @@ The detailed sections follow:
 
 If the compared runs used different servers or durations, the comparison starts with a warning.
 
+## Drive tests
+
+A drive test writes a temporary file, flushes it, then reads it back. The default is 5 seconds for the write and 5 seconds for the read, so one run takes about 10–15 seconds. The write stops early if the file reaches 8 GB, and the temporary file is deleted afterwards.
+
+The result is sequential speed in MB/s, the same kind of number Blackmagic Disk Speed Test reports. That is enough to rank the drives you actually copy large files to. It does not measure small random I/O.
+
+- Local disks, including the internal SSD and USB drives, are measured with the macOS cache bypassed so the number is the drive, not RAM.
+- Mounted shares such as `film`, `tv` and `downloads` report **share speed**: the network path, SMB and the NAS disks together. Those numbers are still useful for deciding which share is slower to use.
+- The internal disk is tested from your home folder, because the system volume itself is read-only.
+
+Save each volume under a name you will recognise later, such as `usb 1tb` or `film share`. Running the same name again replaces the previous result. Record the enclosure or dock, because a USB 3 SATA dock can cap SSD tests even when it is not the limit for a hard drive. Notes can record the cable or port.
+
+Each local-disk run also saves a SMART snapshot when `smartctl` can read the drive. The most useful number for retiring old disks is **power-on time**. The snapshot also keeps:
+
+- Health, model, power-cycle count and form factor when the drive reports 2.5-inch or 3.5-inch
+- Reallocated, pending and uncorrectable sectors, plus interface CRC errors
+- Load-cycle count on hard drives
+- SSD wear, spare capacity and terabytes written on NVMe drives
+
+Hover a SMART label in **All numbers** for a short explanation of that reading.
+
+Network shares do not expose SMART data. USB docks vary; this tool uses the default `smartctl` query, which works with the Sabrent dual SATA bridge.
+
+After a test, NetBench flags SMART health failures, any reallocated, pending or uncorrectable sectors, interface CRC errors, power-on time of 5 years or more, 300,000 or more load cycles, and NVMe spare or wear problems. CRC errors often come from the USB cable or dock; retest after reseating the drive if the count stays small.
+
+Each result also stores drive capacity for local disks and share size for network volumes. `list-drives` and the Drive test catalog start sorted by write speed, fastest first. In the web catalog you can search, filter and click a column header to change that order. Compare two or more saved drive results to see the gap.
+
 ## Saved results
 
-Runs are saved in the `results/` folder next to the script, one JSON file per label (`results/wifi-upstairs.json` for the label `wifi upstairs`). Running a label again replaces its previous result; the menu asks first. `results/settings.json` holds the default server, duration and internet plan speed.
+Network runs are saved in the `results/` folder next to the script, one JSON file per label (`results/wifi-upstairs.json` for the label `wifi upstairs`). Drive results are saved in `results/drives/`. Running a label again replaces its previous result; the menu asks first. `results/settings.json` holds the default server, duration and internet plan speed.
 
 Results saved by older versions of the script still load. They show `n/a` for measurements that didn't exist yet, and their latency appears as `avg, max, loss`. Run those tests again to get the full set.
 

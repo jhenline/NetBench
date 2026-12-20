@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Measure LAN connections (Ethernet, MoCA, Wi-Fi, ...) from one client and compare them.
 
+Also catalogs short sequential drive and share speed tests.
+
 Run with no arguments for an interactive menu, or use the run / list / compare
-subcommands from scripts.
+and drive subcommands from scripts.
 """
 
 import argparse
@@ -895,6 +897,67 @@ def menu_settings(settings):
     print("Saved.")
 
 
+def menu_drive_run(settings):
+    import drive_test
+    print("Pick the volume to test. Share results include the network path.")
+    volume = drive_test.choose_volume()
+    if not volume:
+        return
+    label = ask("Label for this drive", volume["name"])
+    if not label:
+        return
+    slug = slugify(label)
+    if drive_test.drive_path(slug).exists() and not confirm(f"A drive result named {slug!r} exists. Replace it?"):
+        return
+    suggested = volume.get("suggested_enclosure") or (
+        "" if volume.get("network") or volume.get("id") == "internal" else settings.get("drive_enclosure", "")
+    )
+    enclosure = ask("Enclosure / dock (optional, e.g. 'Sabrent EC-HD2B')", suggested)
+    notes = ask("Notes (optional, e.g. 'USB-C cable, rear port')", "")
+    seconds = int(ask("Seconds per write or read pass", settings.get("drive_seconds", drive_test.DEFAULT_SECONDS)))
+    if seconds < drive_test.MIN_SECONDS or seconds > drive_test.MAX_SECONDS:
+        raise ValueError(f"Seconds must be from {drive_test.MIN_SECONDS} to {drive_test.MAX_SECONDS}.")
+    settings["drive_seconds"] = seconds
+    if enclosure and enclosure != "Internal" and not volume.get("network"):
+        settings["drive_enclosure"] = enclosure
+    save_settings(settings)
+    estimate = drive_test.estimate_seconds(seconds)
+    input(f"About {estimate} seconds. Press Enter to start (Ctrl-C to cancel)...")
+    try:
+        drive_test.run_test(label, volume, seconds, notes, enclosure)
+    except KeyboardInterrupt:
+        print("\nTest cancelled. Nothing was saved.")
+
+
+def menu_drive_compare():
+    import drive_test
+    results = drive_test.list_results()
+    drive_test.print_list(results)
+    if len(results) < 2:
+        raise ValueError("Save at least two drive results before comparing.")
+    print("The first one you list is the baseline the others are compared against.")
+    answer = ask("Numbers to compare, e.g. 1,3,4 (or 'all')", "all")
+    if answer.lower() == "all":
+        picked = [data for _, data in results]
+    else:
+        picked = []
+        ranked = sorted(results, key=lambda item: item[1].get("write_mbs") or 0, reverse=True)
+        for part in re.split(r"[,\s]+", answer):
+            if not part:
+                continue
+            if "-" in part:
+                start, _, stop = part.partition("-")
+                numbers = range(int(start), int(stop) + 1)
+            else:
+                numbers = [int(part)]
+            for number in numbers:
+                if not 1 <= number <= len(ranked):
+                    raise ValueError(f"{number} is not in the list.")
+                if ranked[number - 1][1] not in picked:
+                    picked.append(ranked[number - 1][1])
+    drive_test.compare(picked)
+
+
 def menu():
     settings = load_settings()
     while True:
@@ -908,6 +971,10 @@ def menu():
         print(" 4) View one result")
         print(" 5) Rename / edit notes / delete a result")
         print(" 6) Settings (server, seconds, internet speed)")
+        print(" 7) List volumes")
+        print(" 8) Run a drive test")
+        print(" 9) List drive results")
+        print("10) Compare drive results")
         print(" 0) Quit")
         try:
             choice = ask("Choice")
@@ -927,6 +994,16 @@ def menu():
                 menu_rename_delete()
             elif choice == "6":
                 menu_settings(settings)
+            elif choice == "7":
+                import drive_test
+                drive_test.print_volumes()
+            elif choice == "8":
+                menu_drive_run(settings)
+            elif choice == "9":
+                import drive_test
+                drive_test.print_list(drive_test.list_results())
+            elif choice == "10":
+                menu_drive_compare()
             elif choice in ("0", "q", "quit"):
                 return
             else:
@@ -960,6 +1037,18 @@ def main():
     comp.add_argument("labels", nargs="*", help="Results to compare, baseline first (default: all)")
     show = subcommands.add_parser("view", help="Show one saved result")
     show.add_argument("label")
+    subcommands.add_parser("volumes", help="List writable volumes for a drive test")
+    drive = subcommands.add_parser("drive", help="Run and save one sequential drive or share test")
+    drive.add_argument("label", help="Any name, e.g. 'usb 1tb', 'internal', 'film share'")
+    drive.add_argument("volume", help="Volume name or mount, e.g. 'Macintosh HD', /Volumes/1tb, film")
+    drive.add_argument("--seconds", type=int, default=None,
+                       help="Seconds per write or read pass (default 5)")
+    drive.add_argument("--notes", default="", help="Free-text notes saved with the result")
+    drive.add_argument("--enclosure", default=None,
+                       help="Enclosure or dock used for this test, e.g. 'Sabrent EC-HD2B'")
+    subcommands.add_parser("list-drives", help="List saved drive results, fastest write first")
+    drive_comp = subcommands.add_parser("compare-drives", help="Compare saved drive results side by side")
+    drive_comp.add_argument("labels", nargs="*", help="Drive results to compare, baseline first (default: all)")
     args = parser.parse_args()
 
     migrate_legacy()
@@ -974,6 +1063,23 @@ def main():
             compare([load_result(label) for label in args.labels])
         else:
             compare([data for _, data in list_results()])
+    elif args.mode == "volumes":
+        import drive_test
+        drive_test.print_volumes()
+    elif args.mode == "drive":
+        import drive_test
+        seconds = drive_test.DEFAULT_SECONDS if args.seconds is None else args.seconds
+        drive_test.run_test(args.label, args.volume, seconds, args.notes,
+                            enclosure="" if args.enclosure is None else args.enclosure)
+    elif args.mode == "list-drives":
+        import drive_test
+        drive_test.print_list(drive_test.list_results())
+    elif args.mode == "compare-drives":
+        import drive_test
+        if args.labels:
+            drive_test.compare([drive_test.load_result(label) for label in args.labels])
+        else:
+            drive_test.compare([data for _, data in drive_test.list_results()])
     else:
         run_test(args.label, str(args.server), args.seconds, args.repeat, args.notes,
                  internet_mbps=args.internet_mbps)

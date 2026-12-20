@@ -18,6 +18,7 @@ import time
 from urllib.parse import parse_qs, unquote, urlparse
 import webbrowser
 
+import drive_test as dt
 import lan_test as lt
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -55,7 +56,10 @@ class Run:
                 raise ApiError("A test is already running. Wait for it or cancel it.", HTTPStatus.CONFLICT)
             self.state, self.log, self.params = "running", [], params
             self.started, self.finished = time.time(), None
-            self.estimate = lt.estimate_seconds(params["seconds"], params["repeats"], params["internet_mbps"])
+            if params.get("kind") == "drive":
+                self.estimate = dt.estimate_seconds(params["seconds"])
+            else:
+                self.estimate = lt.estimate_seconds(params["seconds"], params["repeats"], params["internet_mbps"])
             self.slug = self.error = None
             self.cancel = threading.Event()
         threading.Thread(target=self._work, daemon=True).start()
@@ -67,9 +71,14 @@ class Run:
     def _work(self):
         p = self.params
         try:
-            data = lt.run_test(p["label"], p["server"], p["seconds"], p["repeats"], p["notes"],
-                               internet_mbps=p["internet_mbps"], log=self.append, cancel=self.cancel,
-                               show_table=False)
+            if p.get("kind") == "drive":
+                data = dt.run_test(p["label"], p["volume"], p["seconds"], p["notes"],
+                                   enclosure=p.get("enclosure", ""),
+                                   log=self.append, cancel=self.cancel, show_table=False)
+            else:
+                data = lt.run_test(p["label"], p["server"], p["seconds"], p["repeats"], p["notes"],
+                                   internet_mbps=p["internet_mbps"], log=self.append, cancel=self.cancel,
+                                   show_table=False)
             state, slug, error = "done", lt.slugify(data["label"]), None
         except lt.Cancelled as exc:
             state, slug, error = "cancelled", None, str(exc)
@@ -117,6 +126,9 @@ def meta():
         "default_internet_mbps": lt.DEFAULT_INTERNET_MBPS,
         "grades": lt.GRADES,
         "setup_hints": lt.SETUP_HINTS,
+        "drive_default_seconds": dt.DEFAULT_SECONDS,
+        "drive_min_seconds": dt.MIN_SECONDS,
+        "drive_max_seconds": dt.MAX_SECONDS,
         # Same inputs as lt.estimate_seconds, so the page can show an estimate before starting.
         "timing": {
             "idle": lt.IDLE_PINGS * lt.PING_INTERVAL,
@@ -191,6 +203,69 @@ def result_detail(slug):
     return {"result": data, "summary": summary([data]), "notes": lt.table_notes([data])}
 
 
+def drive_listing():
+    return dt.catalog_rows(dt.list_results())
+
+
+def load_drive(slug):
+    try:
+        return dt.load_result(slug)
+    except ValueError as exc:
+        raise ApiError(str(exc), HTTPStatus.NOT_FOUND) from exc
+
+
+def drive_detail(slug):
+    data = load_drive(slug)
+    return {"result": data, "summary": dt.summary([data]), "warnings": dt.smart_warnings(data.get("smart"))}
+
+
+def compare_drives(slugs):
+    if len(slugs) < 2:
+        raise ApiError("Pick at least two drive results to compare.")
+    results = [load_drive(s) for s in slugs]
+    warnings = []
+    for data in results:
+        for warning in dt.smart_warnings(data.get("smart")):
+            warnings.append(f"{data['label']}: {warning}")
+    return {"results": results, "summary": dt.summary(results), "warnings": warnings}
+
+
+def drive_smart(volume_id):
+    try:
+        volume = dt.resolve_volume(volume_id)
+    except ValueError as exc:
+        raise ApiError(str(exc)) from exc
+    smart = dt.read_smart(volume)
+    return {"volume": volume["id"], "suggested_enclosure": volume.get("suggested_enclosure") or "",
+            "smart": smart, "warnings": dt.smart_warnings(smart)}
+
+
+def update_drive(slug, body):
+    data = load_drive(slug)
+    if "notes" in body:
+        data["notes"] = str(body["notes"]).strip()
+    if "enclosure" in body:
+        data["enclosure"] = str(body["enclosure"]).strip()
+    if "label" in body:
+        new_label = str(body["label"]).strip()
+        new_slug = lt.slugify(new_label)
+        if new_slug != slug and dt.drive_path(new_slug).exists():
+            raise ApiError(f"A drive result named {new_slug!r} already exists.", HTTPStatus.CONFLICT)
+        data["label"] = new_label
+        dt.save_result(data)
+        if new_slug != slug:
+            dt.drive_path(slug).unlink()
+        return {"slug": new_slug}
+    dt.save_result(data)
+    return {"slug": slug}
+
+
+def delete_drive(slug):
+    load_drive(slug)
+    dt.drive_path(lt.slugify(slug)).unlink()
+    return {"deleted": slug}
+
+
 def validate_run(body):
     label = str(body.get("label", "")).strip()
     if not label:
@@ -211,7 +286,7 @@ def validate_run(body):
         raise ApiError("Internet speed can't be negative. Use 0 to skip the real-life tests.")
     if lt.result_path(slug).exists() and not body.get("replace"):
         raise ApiError(f"A result named {slug!r} already exists.", HTTPStatus.CONFLICT)
-    return {"label": label, "server": server, "seconds": seconds, "repeats": repeats,
+    return {"kind": "lan", "label": label, "server": server, "seconds": seconds, "repeats": repeats,
             "notes": str(body.get("notes", "")).strip(), "internet_mbps": internet_mbps}
 
 
@@ -219,6 +294,36 @@ def start_run(body):
     params = validate_run(body)
     settings = lt.load_settings()
     settings.update(server=params["server"], seconds=params["seconds"], internet_mbps=params["internet_mbps"])
+    lt.save_settings(settings)
+    RUN.start(params)
+    return RUN.status()
+
+
+def validate_drive_run(body):
+    label = str(body.get("label", "")).strip()
+    if not label:
+        raise ApiError("Enter a label for this drive test.")
+    slug = lt.slugify(label)
+    try:
+        volume = dt.resolve_volume(str(body.get("volume", "")).strip())
+    except ValueError as exc:
+        raise ApiError(str(exc)) from exc
+    seconds = int(body.get("seconds") or dt.DEFAULT_SECONDS)
+    if seconds < dt.MIN_SECONDS or seconds > dt.MAX_SECONDS:
+        raise ApiError(f"Seconds must be from {dt.MIN_SECONDS} to {dt.MAX_SECONDS}.")
+    if dt.drive_path(slug).exists() and not body.get("replace"):
+        raise ApiError(f"A drive result named {slug!r} already exists.", HTTPStatus.CONFLICT)
+    enclosure = str(body.get("enclosure", "")).strip() or (volume.get("suggested_enclosure") or "")
+    return {"kind": "drive", "label": label, "volume": volume["id"], "volume_name": volume["name"],
+            "seconds": seconds, "notes": str(body.get("notes", "")).strip(), "enclosure": enclosure}
+
+
+def start_drive_run(body):
+    params = validate_drive_run(body)
+    settings = lt.load_settings()
+    settings["drive_seconds"] = params["seconds"]
+    if params["enclosure"] and params["enclosure"] != "Internal":
+        settings["drive_enclosure"] = params["enclosure"]
     lt.save_settings(settings)
     RUN.start(params)
     return RUN.status()
@@ -273,6 +378,13 @@ def save_settings(body):
         if internet_mbps < 0:
             raise ApiError("Internet speed can't be negative.")
         settings["internet_mbps"] = internet_mbps
+    if body.get("drive_seconds") is not None:
+        drive_seconds = int(body["drive_seconds"])
+        if drive_seconds < dt.MIN_SECONDS or drive_seconds > dt.MAX_SECONDS:
+            raise ApiError(f"Drive seconds must be from {dt.MIN_SECONDS} to {dt.MAX_SECONDS}.")
+        settings["drive_seconds"] = drive_seconds
+    if "drive_enclosure" in body:
+        settings["drive_enclosure"] = str(body.get("drive_enclosure") or "").strip()
     lt.save_settings(settings)
     return settings
 
@@ -281,6 +393,8 @@ def settings_with_defaults():
     settings = lt.load_settings()
     settings.setdefault("seconds", lt.DEFAULT_SECONDS)
     settings.setdefault("internet_mbps", lt.DEFAULT_INTERNET_MBPS)
+    settings.setdefault("drive_seconds", dt.DEFAULT_SECONDS)
+    settings.setdefault("drive_enclosure", "")
     return settings
 
 
@@ -364,12 +478,30 @@ class Handler(BaseHTTPRequestHandler):
             case ("GET", ["compare"]):
                 slugs = [s for value in query.get("slugs", []) for s in value.split(",") if s]
                 return compare(slugs)
+            case ("GET", ["volumes"]):
+                return dt.list_volumes()
+            case ("GET", ["smart"]):
+                volume_id = (query.get("volume") or [""])[0]
+                return drive_smart(volume_id)
+            case ("GET", ["drives"]):
+                return drive_listing()
+            case ("GET", ["drives", slug]):
+                return drive_detail(slug)
+            case ("PATCH", ["drives", slug]):
+                return update_drive(slug, self.body())
+            case ("DELETE", ["drives", slug]):
+                return delete_drive(slug)
+            case ("GET", ["compare-drives"]):
+                slugs = [s for value in query.get("slugs", []) for s in value.split(",") if s]
+                return compare_drives(slugs)
             case ("POST", ["preflight"]):
                 return preflight(self.body())
             case ("GET", ["run"]):
                 return RUN.status()
             case ("POST", ["run"]):
                 return start_run(self.body())
+            case ("POST", ["drive-run"]):
+                return start_drive_run(self.body())
             case ("POST", ["run", "cancel"]):
                 self.body()
                 RUN.cancel.set()
@@ -386,7 +518,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def send_static(self, path):
-        relative = "index.html" if path in ("", "/") else path.lstrip("/")
+        relative = "index.html" if path in ("", "/") else path.lstrip("/").split("?", 1)[0]
         file = (STATIC_DIR / relative).resolve()
         if not file.is_relative_to(STATIC_DIR) or not file.is_file():
             raise ApiError("Not found.", HTTPStatus.NOT_FOUND)
