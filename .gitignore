@@ -1,5 +1,7 @@
 .DS_Store
 __pycache__/
 *.pyc
+helpers/wd_smart
+helpers/usb_smart
 # Local test results and settings (server address)
 results/

@@ -246,6 +246,11 @@ def update_drive(slug, body):
         data["notes"] = str(body["notes"]).strip()
     if "enclosure" in body:
         data["enclosure"] = str(body["enclosure"]).strip()
+    if "form_factor" in body:
+        form = dt.normalize_form_factor(body["form_factor"])
+        if form not in dt.FORM_FACTORS:
+            raise ApiError('Choose 2.5", 2.5" External, 3.5", or 3.5" External.')
+        data.setdefault("smart", {})["form_factor"] = form
     if "label" in body:
         new_label = str(body["label"]).strip()
         new_slug = lt.slugify(new_label)
@@ -427,7 +432,9 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         try:
             self.check_host()
-            if url.path.startswith("/api/"):
+            if method == "GET" and url.path == "/api/drives.csv":
+                self.send_csv(dt.drives_csv(dt.list_results()), "netbench-drives.csv")
+            elif url.path.startswith("/api/"):
                 self.send_json(self.route(method, url))
             elif method == "GET":
                 self.send_static(url.path)
@@ -507,6 +514,16 @@ class Handler(BaseHTTPRequestHandler):
                 RUN.cancel.set()
                 return RUN.status()
         raise ApiError("Not found.", HTTPStatus.NOT_FOUND)
+
+    def send_csv(self, text, filename):
+        payload = ("\ufeff" + text).encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(payload)
 
     def send_json(self, data, status=HTTPStatus.OK):
         payload = json.dumps(data).encode()

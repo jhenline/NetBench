@@ -34,7 +34,7 @@ python3 web.py
 This opens NetBench in your browser at `http://127.0.0.1:8765/`. It has four tabs:
 
 - **Run a test**: the same settings as the menu, plus a **Check connection** button that runs the pre-flight checks. During a run you see a live log, the elapsed time and about how long is left. **Cancel** stops after the step that's running, and nothing is saved.
-- **Drive test**: pick a writable volume, give the result a name, note the enclosure or dock, and run a short sequential write then read. The catalog under the form lists saved drives with Kind, Form, Write, Read, Drive Size, enclosure, model and power-on hours. Search by label, model, serial or volume, filter by Kind, Form or SMART flags, and click a column header to sort. The default sort is fastest write first.
+- **Drive test**: pick a writable volume, give the result a name, note the enclosure or dock, and run a short sequential write then read. The catalog under the form lists saved drives with Kind, Form, Write, Read, Drive Size, enclosure, model and power-on hours. Search by label, model, serial or volume, filter by Kind, Form or SMART flags, and click a column header to sort. The default sort is fastest write first. **Export CSV** downloads every saved drive result, including SMART flags and load cycles. Open a saved drive result to edit Form; the choices are `2.5"`, `2.5" External`, `3.5"` and `3.5" External`.
 - **Results**: saved drive results and network runs in separate tables. Drive results use the same columns, search, filters and sort as the catalog. Network results can be searched and filtered by link, and sorted by clicking a column header. Drag a drive column header to reorder them; the browser remembers that order. Open one to see its summary, charts and all its numbers, and to rename it, edit its notes or delete it. For multi-pass network runs it also charts each pass.
 - **Compare**: switch between **Network** and **Drives**. Search or filter the picker, then tick two or more results (up to 8) and pick a baseline. For network results you get the summary table (★ marks the best, with % change from the baseline and good/fair/poor badges) and charts:
   - TCP throughput
@@ -185,20 +185,20 @@ The result is sequential speed in MB/s, the same kind of number Blackmagic Disk 
 
 Save each volume under a name you will recognise later, such as `usb 1tb` or `film share`. Running the same name again replaces the previous result. Record the enclosure or dock, because a USB 3 SATA dock can cap SSD tests even when it is not the limit for a hard drive. Notes can record the cable or port.
 
-Each local-disk run also saves a SMART snapshot when `smartctl` can read the drive. The most useful number for retiring old disks is **power-on time**. The snapshot also keeps:
+Each local-disk run also saves a SMART snapshot when `smartctl` can read the drive, or when a WD Elements-style enclosure returns SMART through USB capture. The most useful number for retiring old disks is **power-on time**. The snapshot also keeps:
 
-- Health, model, power-cycle count and form factor when the drive reports 2.5-inch or 3.5-inch
+- Health, model, power-cycle count and form factor when the drive reports 2.5-inch or 3.5-inch. You can edit Form on a saved result to `2.5"`, `2.5" External`, `3.5"` or `3.5" External`.
 - Reallocated, pending and uncorrectable sectors, plus interface CRC errors
 - Load-cycle count on hard drives
 - SSD wear, spare capacity and terabytes written on NVMe drives
 
 Hover a SMART label in **All numbers** for a short explanation of that reading.
 
-Network shares do not expose SMART data. USB docks vary; this tool uses the default `smartctl` query, which works with the Sabrent dual SATA bridge.
+Network shares do not expose SMART data. USB docks vary; this tool uses the default `smartctl` query, which works with the Sabrent dual SATA bridge. Some WD Elements enclosures block `smartctl` on this Mac. Catalog and preview reads stay mounted and show a warning. A drive test then briefly unmounts the volume, runs a read-only USB capture, remounts it, and saves the returned attributes. That capture needs administrator access and a logged-in Terminal session. If capture returns no attributes, the catalog keeps a warning instead of treating macOS `Not Supported` as a health result.
 
 After a test, NetBench flags SMART health failures, any reallocated, pending or uncorrectable sectors, interface CRC errors, power-on time of 5 years or more, 300,000 or more load cycles, and NVMe spare or wear problems. CRC errors often come from the USB cable or dock; retest after reseating the drive if the count stays small.
 
-Each result also stores drive capacity for local disks and share size for network volumes. `list-drives` and the Drive test catalog start sorted by write speed, fastest first. In the web catalog you can search, filter and click a column header to change that order. Compare two or more saved drive results to see the gap.
+Each result also stores drive capacity for local disks and share size for network volumes. `list-drives` and the Drive test catalog start sorted by write speed, fastest first. In the web catalog you can search, filter and click a column header to change that order. **Export CSV** saves the catalog with SMART flags and load cycles. Compare two or more saved drive results to see the gap.
 
 ## Saved results
 

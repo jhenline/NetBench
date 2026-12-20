@@ -358,7 +358,7 @@ async function refreshSmartPreview() {
   try {
     const preview = await api(`smart?volume=${encodeURIComponent(volume.id)}`);
     if (token !== smartPreviewToken) return;
-    const summary = smartSummary(preview.smart);
+    const summary = smartSummary(preview.smart).replace(/\.$/, "");
     const warnings = (preview.warnings || []).join(" ");
     hint.dataset.smart = [summary ? `SMART: ${summary}.` : "", warnings].filter(Boolean).join(" ");
   } catch (error) {
@@ -399,8 +399,19 @@ function driveVolumeName(row) {
   return volume || "";
 }
 
+const FORM_OPTIONS = ['2.5"', '2.5" External', '3.5"', '3.5" External'];
+
 function driveForm(row) {
   return row.form_factor || (row.smart || {}).form_factor || "";
+}
+
+function formOptionsHtml(selected, { includeBlank = false } = {}) {
+  const blank = includeBlank
+    ? `<option value="" ${selected ? "" : "selected"}>Choose…</option>`
+    : "";
+  return blank + FORM_OPTIONS.map((option) =>
+    `<option value="${esc(option)}" ${selected === option ? "selected" : ""}>${esc(option)}</option>`
+  ).join("");
 }
 
 function driveFlagCount(row) {
@@ -532,8 +543,9 @@ function driveToolsHtml(shown, total) {
     <label>Form
       <select data-drive-tool="form">
         <option value="">All</option>
-        <option value='2.5"' ${view.form === '2.5"' ? "selected" : ""}>2.5"</option>
-        <option value='3.5"' ${view.form === '3.5"' ? "selected" : ""}>3.5"</option>
+        ${FORM_OPTIONS.map((option) =>
+          `<option value="${esc(option)}" ${view.form === option ? "selected" : ""}>${esc(option)}</option>`
+        ).join("")}
         <option value="blank" ${view.form === "blank" ? "selected" : ""}>Blank</option>
       </select>
     </label>
@@ -545,6 +557,7 @@ function driveToolsHtml(shown, total) {
       </select>
     </label>
     <button type="button" class="ghost small" data-clear-drive-view>Clear</button>
+    <button type="button" class="ghost small" data-export-drives-csv>Export CSV</button>
     <p class="muted count">${shown} of ${total}</p>
   </div>`;
 }
@@ -593,6 +606,15 @@ function bindDriveTools(root, rerender) {
     saveDriveView({ ...DEFAULT_DRIVE_VIEW, sort: view.sort, dir: view.dir });
     rerender();
   });
+  const exportCsv = root.querySelector("[data-export-drives-csv]");
+  if (exportCsv) exportCsv.addEventListener("click", exportDrivesCsv);
+}
+
+function exportDrivesCsv() {
+  const link = document.createElement("a");
+  link.href = "/api/drives.csv";
+  link.download = "netbench-drives.csv";
+  link.click();
 }
 
 function bindLanTools(root, rerender) {
@@ -660,7 +682,9 @@ function driveColumns(options = {}) {
       row.power_on_hours ?? (row.smart || {}).power_on_hours
     )) },
     { id: "smart", label: "SMART", text: true, help: "Drive health from SMART. A flag count means one or more saved readings need a look, such as CRC errors or long power-on time.", cell: (row) => {
-      const health = row.smart_health || (row.smart || {}).health || "n/a";
+      const health = row.smart_health || (row.smart || {}).health;
+      const warning = row.smart_warning || (row.smart || {}).warning;
+      if (!health) return esc(warning || "n/a");
       const flags = (row.warnings || []).length;
       return esc(flags ? `${health} · ${flags} flag${flags === 1 ? "" : "s"}` : health);
     } },
@@ -1060,6 +1084,7 @@ async function showDriveResult(slug) {
         <div class="actions">
           <a href="#compare/drives">Compare…</a>
           <button type="button" class="secondary small" data-action="rename">Rename</button>
+          <button type="button" class="secondary small" data-action="form">Edit form</button>
           <button type="button" class="secondary small" data-action="enclosure">Edit enclosure</button>
           <button type="button" class="secondary small" data-action="notes">Edit notes</button>
           <button type="button" class="danger small" data-action="delete">Delete</button>
@@ -1068,6 +1093,7 @@ async function showDriveResult(slug) {
     </div>
     <div id="single-report"></div>`;
   view.querySelector("[data-action=rename]").addEventListener("click", () => editDrive(slug, "label", data.label));
+  view.querySelector("[data-action=form]").addEventListener("click", () => editDriveForm(slug, driveForm(data)));
   view.querySelector("[data-action=enclosure]").addEventListener("click", () => editDrive(slug, "enclosure", data.enclosure || ""));
   view.querySelector("[data-action=notes]").addEventListener("click", () => editDrive(slug, "notes", data.notes || ""));
   view.querySelector("[data-action=delete]").addEventListener("click", () => deleteDrive(slug, data.label));
@@ -1113,6 +1139,41 @@ async function editDrive(slug, field, current) {
   } catch (error) {
     toast(error.message);
   }
+}
+
+function editDriveForm(slug, current) {
+  const card = $("#result-view .card");
+  const existing = card.querySelector("[data-form-edit]");
+  if (existing) {
+    existing.remove();
+    return;
+  }
+  const form = document.createElement("form");
+  form.dataset.formEdit = "1";
+  form.className = "form-edit";
+  form.innerHTML = `
+    <label>Form
+      <select name="form_factor">${formOptionsHtml(current, { includeBlank: !FORM_OPTIONS.includes(current) })}</select>
+    </label>
+    <button type="submit" class="small">Save</button>
+    <button type="button" class="secondary small" data-cancel>Cancel</button>`;
+  card.append(form);
+  form.querySelector("select").focus();
+  form.querySelector("[data-cancel]").addEventListener("click", () => form.remove());
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const value = form.form_factor.value;
+    if (!FORM_OPTIONS.includes(value)) {
+      toast('Choose 2.5", 2.5" External, 3.5", or 3.5" External.');
+      return;
+    }
+    try {
+      await api(`drives/${encodeURIComponent(slug)}`, { method: "PATCH", body: { form_factor: value } });
+      route();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
 }
 
 async function deleteDrive(slug, label) {
